@@ -104,13 +104,13 @@ private final class CaptureBoundary: Sendable {
 /// All conversion runs on one queue. Queued buffers are owned by the caller.
 private final class AudioStreamPump: @unchecked Sendable {
     private let queue = DispatchQueue(label: "jp.ainotane.voice-seed.audio", qos: .userInitiated)
-    private let continuation: AsyncThrowingStream<AnalyzerInput, Error>.Continuation
+    private let continuation: AsyncThrowingStream<AVAudioPCMBuffer, Error>.Continuation
     private let target: AVAudioFormat
     private var converter: AVAudioConverter?
     private var closed = false
     var onLevel: (@Sendable (Double) -> Void)?
 
-    init(target: AVAudioFormat, continuation: AsyncThrowingStream<AnalyzerInput, Error>.Continuation) {
+    init(target: AVAudioFormat, continuation: AsyncThrowingStream<AVAudioPCMBuffer, Error>.Continuation) {
         self.target = target; self.continuation = continuation
     }
 
@@ -143,7 +143,7 @@ private final class AudioStreamPump: @unchecked Sendable {
     }
 
     private func yield(_ buffer: AVAudioPCMBuffer) throws {
-        if case .dropped = continuation.yield(AnalyzerInput(buffer: buffer)) {
+        if case .dropped = continuation.yield(buffer) {
             throw VoiceError.message("音声認識が追いつかないため音声入力を中止しました。ほかの重い処理を止めてお試しください。")
         }
     }
@@ -172,8 +172,17 @@ private final class AudioStreamPump: @unchecked Sendable {
 }
 
 @MainActor final class StreamingSpeechSession {
-    private let transcriber: DictationTranscriber
-    private let analyzer: SpeechAnalyzer
+    private enum Backend {
+        case apple(DictationTranscriber, SpeechAnalyzer)
+        #if SPEECH_CPP
+        case parakeet
+        #endif
+    }
+    private let backend: Backend
+    private var analyzer: SpeechAnalyzer? {
+        if case let .apple(_, analyzer) = backend { return analyzer }
+        return nil
+    }
     private let format: AVAudioFormat
     private var pump: AudioStreamPump?
     private var reader: Task<String, Error>?
@@ -184,11 +193,22 @@ private final class AudioStreamPump: @unchecked Sendable {
     var onLevel: ((Double) -> Void)?
     var onFailure: ((Error) -> Void)?
 
-    private init(transcriber: DictationTranscriber, analyzer: SpeechAnalyzer, format: AVAudioFormat) {
-        self.transcriber = transcriber; self.analyzer = analyzer; self.format = format
+    private init(backend: Backend, format: AVAudioFormat) {
+        self.backend = backend; self.format = format
     }
 
-    static func prepare(vocabulary: [String]) async throws -> StreamingSpeechSession {
+    static func prepare(vocabulary: [String], engine: RecognitionEngine = .selected) async throws -> StreamingSpeechSession {
+        try Task.checkCancellation()
+        #if SPEECH_CPP
+        if engine == .parakeet {
+            try await Parakeet.shared.prepare()
+            try Task.checkCancellation()
+            guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) else {
+                throw VoiceError.message("音声の変換先を準備できません。")
+            }
+            return StreamingSpeechSession(backend: .parakeet, format: format)
+        }
+        #endif
         let transcriber = try await SpeechService.module(progressive: true)
         guard await AssetInventory.status(forModules: [transcriber]) == .installed else { throw VoiceError.message("日本語モデルを準備してください。") }
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: .init(priority: .userInitiated, modelRetention: .processLifetime))
@@ -198,16 +218,34 @@ private final class AudioStreamPump: @unchecked Sendable {
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { throw VoiceError.message("認識用の音声形式を取得できません。") }
         try await analyzer.prepareToAnalyze(in: format)
         try Task.checkCancellation()
-        return StreamingSpeechSession(transcriber: transcriber, analyzer: analyzer, format: format)
+        return StreamingSpeechSession(backend: .apple(transcriber, analyzer), format: format)
     }
 
     private func startStream() async throws {
         guard !started else { throw VoiceError.message("音声認識セッションは開始済みです。") }
         started = true
-        let (stream, continuation) = AsyncThrowingStream<AnalyzerInput, Error>.makeStream(bufferingPolicy: .bufferingOldest(512))
+        let (stream, continuation) = AsyncThrowingStream<AVAudioPCMBuffer, Error>.makeStream(bufferingPolicy: .bufferingOldest(512))
         let pump = AudioStreamPump(target: format, continuation: continuation)
         pump.onLevel = { [weak self] level in Task { @MainActor in self?.onLevel?(level) } }
         self.pump = pump
+        #if SPEECH_CPP
+        if case .parakeet = backend {
+            reader = Task { [weak self] in
+                do {
+                    return try await Parakeet.shared.recognize(stream) { [weak self] text in
+                        guard let self, !text.isEmpty, !Task.isCancelled else { return }
+                        if self.firstPreviewAt == nil { self.firstPreviewAt = Date() }
+                        self.onPreview?(text)
+                    }
+                } catch {
+                    if !(error is CancellationError) { self?.onFailure?(error) }
+                    throw error
+                }
+            }
+            return
+        }
+        #endif
+        guard case let .apple(transcriber, analyzer) = backend else { throw VoiceError.message("音声認識の準備ができていません。") }
         reader = Task { [weak self, transcriber] in
             var transcript = TranscriptBuffer(paragraphPause: 1.2)
             do {
@@ -225,7 +263,7 @@ private final class AudioStreamPump: @unchecked Sendable {
                 throw error
             }
         }
-        try await analyzer.start(inputSequence: stream)
+        try await analyzer.start(inputSequence: stream.map { AnalyzerInput(buffer: $0) })
         try Task.checkCancellation()
     }
 
@@ -250,13 +288,13 @@ private final class AudioStreamPump: @unchecked Sendable {
     func finish() async throws -> String {
         do {
             try await feeder?.value
-            try await analyzer.finalizeAndFinishThroughEndOfInput()
+            try await analyzer?.finalizeAndFinishThroughEndOfInput()
             let text = try await reader?.value ?? ""
             guard !text.isEmpty else { throw VoiceError.noSpeech }
             return text
         } catch {
             reader?.cancel()
-            await analyzer.cancelAndFinishNow()
+            await analyzer?.cancelAndFinishNow()
             throw error
         }
     }
@@ -264,16 +302,22 @@ private final class AudioStreamPump: @unchecked Sendable {
     func cancel() {
         onFailure = nil; onPreview = nil; onLevel = nil
         feeder?.cancel(); pump?.finish(cancelled: true); reader?.cancel()
-        Task { await analyzer.cancelAndFinishNow() }
+        Task { await analyzer?.cancelAndFinishNow() }
     }
 
     /// Replays only a specifically selected test file at real-time pace. Never opens the microphone.
     static func benchmark(file: URL) async throws -> [String: Any] {
+        try await replay(file: file, importing: false, engine: .selected)
+    }
+
+    static func replay(file: URL, importing: Bool, engine: RecognitionEngine) async throws -> [String: Any] {
         let start = Date()
-        let session = try await prepare(vocabulary: [])
+        let session = try await prepare(vocabulary: [], engine: engine)
         let prepared = Date()
-        try await session.startStream()
         let audio = try AVAudioFile(forReading: file)
+        // Exercise the same feeder used by MicrophoneCapture, including EOF.
+        let (buffers, input) = AsyncThrowingStream<AVAudioPCMBuffer, Error>.makeStream(bufferingPolicy: .bufferingOldest(512))
+        try await session.start(buffers: buffers)
         let chunk = AVAudioFrameCount(max(1, audio.processingFormat.sampleRate * 0.04))
         var frames: AVAudioFramePosition = 0
         let feedingStarted = Date()
@@ -281,14 +325,15 @@ private final class AudioStreamPump: @unchecked Sendable {
             while audio.framePosition < audio.length {
                 guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: chunk) else { throw VoiceError.message("テスト音声を読み取れません。") }
                 try audio.read(into: buffer)
-                session.pump?.enqueue(buffer)
+                guard buffer.frameLength > 0 else { break }
+                guard case .enqueued = input.yield(buffer) else { throw VoiceError.message("音声ファイルの読み込みが中断されました。") }
                 frames += AVAudioFramePosition(buffer.frameLength)
-                let due = Double(frames) / audio.processingFormat.sampleRate
+                let due = Double(frames) / audio.processingFormat.sampleRate / (importing ? 5 : 1)
                 let remaining = due - Date().timeIntervalSince(feedingStarted)
                 if remaining > 0 { try await Task.sleep(for: .seconds(remaining)) }
             }
             let released = Date()
-            session.pump?.finish()
+            input.finish()
             let text = try await session.finish()
             return ["preparationSeconds": prepared.timeIntervalSince(start),
                     "audioSeconds": Double(audio.length) / audio.processingFormat.sampleRate,

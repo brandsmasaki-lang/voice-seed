@@ -44,6 +44,26 @@ enum FnInputProtection {
     @Published var confirmingHistoryDeletion = false
     @Published var confirmingUsageReset = false
     @Published private(set) var activity: LocalActivitySnapshot
+    @Published private(set) var recognitionEngine = RecognitionEngine.selected
+    private var refreshGeneration = 0
+    #if SPEECH_CPP
+    func selectEngine(_ engine: RecognitionEngine) {
+        guard !busy, !installing, recognitionEngine != engine else { return }
+        refreshGeneration += 1
+        warmTask?.cancel()
+        warmTask = nil
+        modelReady = false
+        modelStatus = "日本語モデルを確認中…"
+        recognitionEngine = engine
+        UserDefaults.standard.set(engine.rawValue, forKey: RecognitionEngine.preference)
+        Task {
+            guard recognitionEngine == engine else { return }
+            if engine == .apple { await Parakeet.shared.unload() }
+            guard recognitionEngine == engine else { return }
+            await refresh()
+        }
+    }
+    #endif
     @Published var modelStatus = "日本語モデルを確認中…"
     @Published var level: Double = 0
     @Published var seconds = 0
@@ -294,7 +314,10 @@ enum FnInputProtection {
     }
 
     func refresh() async {
+        refreshGeneration += 1
+        let generation = refreshGeneration
         let readiness = await speechModel.read()
+        guard generation == refreshGeneration else { return }
         modelStatus = readiness.status
         modelReady = readiness.ready
         llmStatus = SpeechService.refinementStatus
@@ -304,13 +327,14 @@ enum FnInputProtection {
     private func prewarm() {
         guard modelReady, !busy, warmTask == nil else { return }
         let vocabulary = TextPipeline.recognitionVocabulary(dictionary)
-        warmTask = Task { try await StreamingSpeechSession.prepare(vocabulary: vocabulary) }
+        let engine = recognitionEngine
+        warmTask = Task { try await StreamingSpeechSession.prepare(vocabulary: vocabulary, engine: engine) }
     }
 
     func installModel() {
         guard !installing, !busy else { return }
         installing = true
-        notice = "日本語モデルをAppleからダウンロードします。音声は送信しません。"
+        notice = recognitionEngine == .apple ? "日本語モデルをAppleからダウンロードします。音声は送信しません。" : "このMacで日本語モデルを準備しています。"
         work = Task {
             do { try await speechModel.install(); notice = "日本語モデルの準備ができました。入力画面で試せます。" }
             catch { notice = "モデルを準備できませんでした: \(error.localizedDescription)" }
@@ -391,7 +415,7 @@ enum FnInputProtection {
             do {
                 let session: StreamingSpeechSession
                 if let pending { session = try await pending.value }
-                else { session = try await StreamingSpeechSession.prepare(vocabulary: vocabulary) }
+                else { session = try await StreamingSpeechSession.prepare(vocabulary: vocabulary, engine: recognitionEngine) }
                 guard !Task.isCancelled, sessionID == id else {
                     session.cancel()
                     throw CancellationError()
@@ -695,7 +719,8 @@ enum FnInputProtection {
         let heard = heard.trimmingCharacters(in: .whitespacesAndNewlines)
         let written = written.trimmingCharacters(in: .whitespacesAndNewlines)
         switch DictionaryCorrection.apply(heard: heard, written: written, to: &entries) {
-        case .addedHint: notice = "「\(written)」を認識ヒントに登録しました。次回から、この表記で認識されやすくなります。"
+        case .addedHint:
+            notice = recognitionEngine == .apple ? "「\(written)」を認識ヒントに登録しました。次回から、この表記で認識されやすくなります。" : "認識ヒントを保存しました。ヒントは「Apple標準」で使えます。今の設定で置き換えるには、間違って出た言葉も登録してください。"
         case .addedReplacement: notice = "登録しました。次回から「\(heard)」は「\(written)」に置き換えます。"
         case .updatedReplacement: notice = "更新しました。次回から「\(heard)」は「\(written)」に置き換えます。"
         case .duplicate: notice = "すでに登録されています。"; return

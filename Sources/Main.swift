@@ -120,11 +120,21 @@ import FoundationModels
                     }
                     result["speech"] = await SpeechService.status()
                     result["llm"] = SpeechService.refinementStatus
+                    #if SPEECH_CPP
+                    result["engine"] = RecognitionEngine.selected.rawValue
+                    result["speechAvailable"] = String(await SpeechService.readiness().ready)
+                    #else
                     result["speechAvailable"] = String(SpeechTranscriber.isAvailable)
+                    #endif
+                } catch VoiceError.noSpeech {
+                    result["error"] = "音声が検出されませんでした。"; exitCode = 1
                 } catch { result["error"] = error.localizedDescription; exitCode = 1 }
                 result["version"] = AppMetadata.version
                 result["build"] = AppMetadata.build
                 if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]), let string = String(data: data, encoding: .utf8) { print(string) }
+                #if SPEECH_CPP
+                await Parakeet.shared.shutdown()
+                #endif
                 fflush(stdout)
                 exit(exitCode)
             }
@@ -148,6 +158,19 @@ import FoundationModels
         if !flag { model?.showWindow() }
         return true
     }
+
+    #if SPEECH_CPP
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        permissionTimer?.invalidate()
+        model?.fnMonitor?.stop()
+        model?.shutdown()
+        Task {
+            await Parakeet.shared.shutdown()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+    #endif
 
     func applicationWillTerminate(_ notification: Notification) {
         model?.shutdown()

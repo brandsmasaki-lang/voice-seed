@@ -8,6 +8,31 @@ enum VoiceError: LocalizedError {
     var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
 }
 
+enum RecognitionEngine: String, CaseIterable {
+    #if SPEECH_CPP
+    case parakeet
+    #endif
+    case apple
+
+    static let preference = "recognitionEngine"
+    static var selected: Self {
+        #if SPEECH_CPP
+        return Self(rawValue: UserDefaults.standard.string(forKey: preference) ?? "") ?? .parakeet
+        #else
+        return .apple
+        #endif
+    }
+
+    var title: String {
+        switch self {
+        #if SPEECH_CPP
+        case .parakeet: return "こえのたね日本語"
+        #endif
+        case .apple: return "Apple標準"
+        }
+    }
+}
+
 struct SpeechModelReadiness {
     let ready: Bool
     let status: String
@@ -35,6 +60,16 @@ enum SpeechService {
     }
 
     static func readiness() async -> SpeechModelReadiness {
+        #if SPEECH_CPP
+        if RecognitionEngine.selected == .parakeet {
+            do {
+                _ = try await Parakeet.shared.prepare()
+                return .init(ready: true, status: "こえのたね日本語の準備完了")
+            } catch {
+                return .init(ready: false, status: "日本語モデルを読み込めません。設定でApple標準に切り替えられます。")
+            }
+        }
+        #endif
         do {
             let transcriber = try await module()
             switch await AssetInventory.status(forModules: [transcriber]) {
@@ -48,6 +83,9 @@ enum SpeechService {
     }
 
     static func install() async throws {
+        #if SPEECH_CPP
+        if RecognitionEngine.selected == .parakeet { try await Parakeet.shared.prepare(); return }
+        #endif
         let transcriber = try await module()
         if let installation = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
             try await installation.downloadAndInstall()
@@ -55,6 +93,13 @@ enum SpeechService {
     }
 
     static func transcribe(file: URL, vocabulary: [String]) async throws -> String {
+        #if SPEECH_CPP
+        if RecognitionEngine.selected == .parakeet {
+            let result = try await StreamingSpeechSession.replay(file: file, importing: true, engine: .parakeet)
+            guard let text = result["text"] as? String else { throw VoiceError.noSpeech }
+            return text
+        }
+        #endif
         let transcriber = try await module()
         guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
             throw VoiceError.message("「設定」から日本語モデルを準備してください。初回のみインターネット接続が必要です。")

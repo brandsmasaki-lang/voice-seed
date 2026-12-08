@@ -201,11 +201,11 @@ struct InputSetupView: View {
                         Text(model.modelStatus).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(model.installing ? "ダウンロード中…" : "日本語モデルを準備") { model.installModel() }
+                    Button(model.installing ? "準備中…" : "日本語モデルを準備") { model.installModel() }
                         .disabled(model.installing || model.busy)
                     if model.installing { ProgressView().controlSize(.small) }
                 }
-                Text("初回はモデルのダウンロードが必要です。「準備完了」まで待ってください。Apple Intelligenceの設定とは別です。")
+                Text(model.recognitionEngine == .apple ? "初回はモデルのダウンロードが必要です。「準備完了」まで待ってください。Apple Intelligenceの設定とは別です。" : "アプリに入っているモデルを使います。設定の「音声認識」でApple標準にも切り替えられます。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             else { statusRow(done: true, title: "日本語モデル", pending: "", button: "") {} }
@@ -284,7 +284,7 @@ struct InputReadyView: View {
                     Text("パスワード入力などを終え、通常の入力欄でFnを押し直してください。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 } else {
-                    Text((["日本語モデル", "マイク"] + (model.fnEnabled ? ["Fnキーの検知"] : []) + (model.autoPaste ? ["自動貼り付け"] : []))
+                    Text(([model.recognitionEngine == .apple ? "日本語モデル" : model.recognitionEngine.title, "マイク"] + (model.fnEnabled ? ["Fnキーの検知"] : []) + (model.autoPaste ? ["自動貼り付け"] : []))
                         .map { "✓ " + $0 }.joined(separator: "　"))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
@@ -463,7 +463,7 @@ struct DictionaryView: View {
             Button("Macのユーザ辞書を取り込む") { model.importSystemDictionary() }
                 .disabled(model.busy || model.readingDictionary)
                 .help("Macのテキスト置換に登録した読みと表記を追加します")
-            Text("名前や専門用語の表記を登録できます。認識のヒントと、認識後の置換に使います。")
+            Text(model.recognitionEngine == .apple ? "名前や専門用語の表記を登録できます。認識のヒントと、認識後の置換に使います。" : "「こえのたね日本語」では、間違って出た言葉と正しい表記を両方登録すると置き換えられます。単語だけの認識ヒントは「Apple標準」で使えます。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             HStack {
                 TextField("認識される言葉", text: $form.heard)
@@ -559,7 +559,21 @@ struct SettingsView: View {
                     Button("入力画面で試す") { model.selectedTab = "入力"; model.refreshInputPermissions() }
                 }
                 card("音声認識", icon: "waveform") {
+                    #if SPEECH_CPP
+                    Picker("音声認識エンジン", selection: Binding(get: { model.recognitionEngine }, set: model.selectEngine)) {
+                        ForEach(RecognitionEngine.allCases, id: \.self) { engine in
+                            Text(engine.title).tag(engine)
+                        }
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                    .disabled(model.busy || model.installing)
+                    Text(model.recognitionEngine == .parakeet
+                        ? "アプリに入っている日本語モデル（speech.cpp）を使います。打鍵音の誤入力を抑えます。"
+                        : "Macの音声認識を使います。辞書に単語だけで登録した認識ヒントも使えます。")
+                        .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                    #else
                     Text("日本語 / Apple SpeechAnalyzer").font(.system(size: 13, weight: .medium))
+                    #endif
                     Text(model.modelStatus).font(.system(size: 11)).foregroundStyle(.secondary)
                     HStack {
                         Button(model.installing ? "モデルを準備中…" : model.modelReady ? "準備完了" : "日本語モデルを準備") { model.installModel() }
@@ -568,7 +582,7 @@ struct SettingsView: View {
                         Spacer()
                         Button("再確認") { Task { await model.refresh() } }.disabled(model.installing)
                     }
-                    Text("初回のモデル取得にインターネットを使います。認識は端末内で実行します。")
+                    Text(model.recognitionEngine == .apple ? "初回のモデル取得にインターネットを使います。認識は端末内で実行します。" : "音声はこのMacで処理します。辞書の置換はどちらでも使えます。")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
                 card("文章を整える", icon: "sparkles") {
