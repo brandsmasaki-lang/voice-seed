@@ -33,7 +33,7 @@ bash iOS/Scripts/prepare-zenz-runtime.sh
 xcodebuild -project iOS/VoiceSeed.xcodeproj -scheme VoiceSeed-iOS \
   -configuration Debug -sdk iphonesimulator \
   -destination 'generic/platform=iOS Simulator' \
-  -derivedDataPath iOS/.build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+  -disableAutomaticPackageResolution -derivedDataPath iOS/.build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
 python3 iOS/Scripts/check-build.py iOS/.build/DerivedData/Build/Products/Debug-iphonesimulator
 ~~~
 
@@ -43,7 +43,7 @@ python3 iOS/Scripts/check-build.py iOS/.build/DerivedData/Build/Products/Debug-i
 
 ~~~sh
 bash iOS/Scripts/test-core.sh
-swift test --package-path iOS
+swift test --package-path iOS --force-resolved-versions
 ~~~
 
 共有処理のテストでは辞書、句読点、音声バッファ、キーボードとの連携を検証します。実際のマイクで確認するときは、入力先でマイクを押した直後から話し、録音を止めたあとに最初の言葉から一度だけ入ることを確認します。

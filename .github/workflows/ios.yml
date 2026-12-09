@@ -20,7 +20,7 @@ jobs:
           python3 iOS/Scripts/generate-project.py --check
           bash iOS/Scripts/test-core.sh
           bash iOS/Scripts/prepare-azoo-dictionary.sh
-          swift test --package-path iOS
+          swift test --package-path iOS --force-resolved-versions
       - name: Prepare verified on-device speech library and Japanese models
         run: |
           bash iOS/Scripts/build-speech-ios.sh iphonesimulator
@@ -32,7 +32,7 @@ jobs:
           set -o pipefail
           xcodebuild -project iOS/VoiceSeed.xcodeproj -scheme VoiceSeed-iOS \
             -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath iOS/.build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build \
+            -disableAutomaticPackageResolution -derivedDataPath iOS/.build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build \
             | tee /tmp/voice-seed-ios-build.log
       - name: Validate embedded extension and PC icon
         run: python3 iOS/Scripts/check-build.py iOS/.build/DerivedData/Build/Products/Debug-iphonesimulator
