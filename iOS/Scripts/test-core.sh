@@ -10,7 +10,7 @@ clang -fobjc-arc -fmodules -fmodules-cache-path="$PWD/.build/module-cache" \
   -o .build/KeyboardDocumentAccessTests
 .build/KeyboardDocumentAccessTests
 swiftc -target arm64-apple-macosx26.0 -module-cache-path "$PWD/.build/module-cache" \
-  -parse-as-library Core/*.swift Tests/PortableCoreTests.swift -o .build/PortableCoreTests
+  -parse-as-library Core/*.swift Keyboard/PhoneNumberEdit.swift Tests/PortableCoreTests.swift -o .build/PortableCoreTests
 .build/PortableCoreTests
 swiftc -target arm64-apple-macosx26.0 -module-cache-path "$PWD/.build/module-cache" \
   -parse-as-library Core/TextPipeline.swift Core/DictionaryImporter.swift ../Tests/DictionaryImporterTests.swift \

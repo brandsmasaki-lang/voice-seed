@@ -46,10 +46,12 @@ private struct DictationHome: View {
                 if !model.modelReady {
                     GroupBox {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("はじめに日本語モデルを準備").font(.headline)
-                            Text("初回のモデル取得に通信します。音声や文章をクラウドAIへ送る処理はありません。").font(.subheadline)
-                            Button(model.downloading ? "ダウンロード中…" : "日本語モデルを準備") { Task { await model.installModel() } }
-                                .buttonStyle(.borderedProminent).disabled(model.downloading)
+                            Text("日本語モデルを確認できません").font(.headline)
+                            Text(model.missingModelText).font(.subheadline)
+                            if model.state.settings.speechChoiceMode == .apple {
+                                Button("日本語モデルを準備") { Task { await model.selectEngine(.apple) } }
+                                    .disabled(!model.canChangeEngine)
+                            }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
@@ -85,7 +87,7 @@ private struct DictationHome: View {
                     GroupBox("貼り付け前の文章") {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(draft.text).textSelection(.enabled)
-                            Text(UIDevice.current.userInterfaceIdiom == .pad ? "キーボードに戻って「修正する」か「貼り付ける」を選べます。" : "入力先に戻り、「貼り付ける」をタップしてください。")
+                            Text(UIDevice.current.userInterfaceIdiom == .pad ? "キーボードに戻って「修正する」か「貼り付ける」を選べます。" : "入力先のキーボード左上にある「…」から、保留した文を貼り付けられます。")
                                 .font(.subheadline).foregroundStyle(.secondary)
                             HStack {
                                 Button("コピーして再開", systemImage: "doc.on.doc") { model.copyRetainedDraft(draft.id) }
@@ -104,9 +106,9 @@ private struct DictationHome: View {
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Text("ほかのアプリで使う").font(.headline)
-                    Text("① 本体でマイクを準備します。\n② LINEやメールの入力欄に戻ります。\n③ 🌐で「オトナの音声入力 こえのたね」に切り替え、マイクをタップ。\n④ " + (UIDevice.current.userInterfaceIdiom == .pad ? "話し終わったら「録音を終了」を押し、「修正する」か「貼り付ける」を選びます。" : "話し終わったら「終了して貼り付け」をタップします。"))
+                    Text("① 本体でマイクを準備します。\n② LINEやメールの入力欄に戻ります。\n③ 🌐で「オトナの音声入力 こえのたね」に切り替え、マイクをタップ。\n④ 話し終わったら同じマイクをもう一度タップすると、文章が入ります。")
                         .font(.subheadline).lineSpacing(6)
-                    Text("待機中も端末のマイク使用表示が出ます。「マイクを終了」か、最後の入力から待機時間が経つと止まります。話している途中では終了しません。待機中の音声は認識・保存しません。")
+                    Text("待機中も端末のマイク使用表示が出ます。「マイクを終了」か、最後の入力から待機時間が経つと止まります。話している途中では終了しません。話し始めが欠けないよう、直近の約1秒を端末のメモリに一時的に置きます。開始前の音声は文字にせず、ファイルにも残しません。")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("最初の設定・入力練習を開く") { model.showSetup = true }
                 }
@@ -196,21 +198,323 @@ private struct BenchmarkView: View {
     private var phrase: BenchmarkPhrase { BenchmarkPhrase.corpus.first { $0.id == selected }! }
 }
 
+// Controls already include their touch area. Avoid adding the List's
+// default vertical padding again. Long text can still grow with Dynamic Type.
+private extension View {
+    func phoneMenuRow(height: CGFloat = 48, leading: CGFloat = 18) -> some View {
+        frame(minHeight: height)
+            .listRowInsets(EdgeInsets(top: 0, leading: leading, bottom: 0, trailing: 18))
+    }
+}
+
+private struct PhoneKeyboardSettings: View {
+    @EnvironmentObject private var model: DictationModel
+    private var settings: LocalSettings { model.state.settings }
+    @State private var resetLearning = false
+    @State private var clearHistory = false
+
+    private func preference<Value>(_ key: WritableKeyPath<LocalSettings, Value>) -> Binding<Value> {
+        Binding(get: { settings[keyPath: key] }, set: { value in
+            model.updateKeyboardSettings { $0[keyPath: key] = value }
+        })
+    }
+
+    var body: some View {
+        Form {
+            Section("日本語の配列") {
+                Picker("配列", selection: preference(\.phoneJapaneseMode)) {
+                    ForEach(PhoneFlickBarMode.japaneseModes, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+            }
+            Section {
+                NavigationLink { PhoneFlickBarSettings() } label: {
+                    LabeledContent("キーボードとページ", value: "\(settings.phoneFlickBarModes.count)個")
+                }
+            } header: { Text("使うキーボードと順番") } footer: {
+                Text("上のバーを上下にフリックしたときに表示するキーボードとページを選び、順番を変えられます。")
+            }
+            Section {
+                Toggle("キーボードごとに位置を覚える", isOn: preference(\.phoneRememberPlacement))
+            } footer: {
+                Text("かなと数字を並べてから英字に切り替えても、かなに戻ると数字も一緒に表示されます。")
+            }
+            Section {
+                Toggle("フリックのみ", isOn: preference(\.phoneFlickOnly))
+                Toggle("日本語の空白を全角にする", isOn: preference(\.phoneWideSpace))
+                Picker("テンキーの左上から2番目", selection: preference(\.phoneSecondKey)) {
+                    Text("戻す（逆順）").tag(PhoneSecondKey.reverse)
+                    Text("左に移動").tag(PhoneSecondKey.left)
+                }
+                Toggle("フリック先の文字をキーに表示", isOn: preference(\.phoneShowLegends))
+                Toggle("キーを押したときの吹き出し", isOn: preference(\.phoneKeyPopups))
+                Toggle("英字・ローマ字に数字の行を表示", isOn: preference(\.phoneNumberRow))
+                Picker("「ABC」で開くキーボード", selection: preference(\.phoneABCDestination)) {
+                    Text("自動").tag(PhoneABCDestination.automatic)
+                    Text("英字（テンキー）").tag(PhoneABCDestination.latinPad)
+                    Text("英字（QWERTY）").tag(PhoneABCDestination.abc)
+                }
+                Text("「自動」では、かなと数字のテンキーからは英字テンキー、ローマ字と50音からはQWERTYが開きます。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Toggle("予測候補", isOn: preference(\.phonePredictions))
+                Toggle("英字の予測変換", isOn: preference(\.phoneEnglishPredictions))
+                Toggle("AI変換", isOn: preference(\.phoneContextKanji))
+                Text("かな入力中に、前後の文に合う漢字を端末内で優先します。登録した単語と学習した候補はそのまま優先します。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Toggle("変換の学習", isOn: preference(\.phoneLearning))
+                Button("変換の学習をリセット", role: .destructive) { resetLearning = true }
+                    .confirmationDialog("学習した候補の順番を消しますか？", isPresented: $resetLearning, titleVisibility: .visible) {
+                        Button("学習をリセット", role: .destructive) {
+                            model.updateKeyboardSettings { $0.phoneLearningReset &+= 1 }
+                        }
+                    } message: { Text("次にキーボードを開くと反映されます。単語辞書は残ります。") }
+                Picker("フリックの感度", selection: preference(\.phoneFlickSensitivity)) {
+                    ForEach(PhoneFlickSensitivity.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+            } header: { Text("入力") } footer: {
+                Text("学習をオンにすると、選んだ候補を同じ読みで優先します。感度を高めにすると、短い動きでフリックできます。")
+            }
+            Section {
+                Toggle("ペースト履歴を残す", isOn: preference(\.phonePasteHistory))
+                Toggle("コピー履歴を残す", isOn: preference(\.phoneCopyHistory))
+                Button("履歴を消去", role: .destructive) { clearHistory = true }
+                    .confirmationDialog("ペーストとコピーの履歴を消しますか？", isPresented: $clearHistory, titleVisibility: .visible) {
+                        Button("履歴を消去", role: .destructive) {
+                            model.updateKeyboardSettings { $0.phoneHistoryReset &+= 1 }
+                        }
+                    }
+            } header: { Text("ペースト履歴") } footer: {
+                Text("キーボードのメモリに合計10件まで一時保存します。コピー履歴をオンにすると、他のアプリでコピーした文字も読み取ります。iOSから許可を求められることがあります。")
+            }
+            Section {
+                NavigationLink { PhoneTemplateSettings() } label: {
+                    LabeledContent("定型文", value: "\(settings.phoneTemplates.count)件")
+                }
+            }
+        }
+        .environment(\.defaultMinListRowHeight, 48)
+        .navigationTitle("キーボードの設定")
+        .toolbar(.hidden, for: .tabBar)
+    }
+}
+
+private struct PhoneTemplateSettings: View {
+    @EnvironmentObject private var model: DictationModel
+    @State private var edit: TemplateEdit?
+    private var templates: [String] { model.state.settings.phoneTemplates }
+
+    private struct TemplateEdit: Identifiable {
+        let id = UUID()
+        var index: Int?
+        var text = ""
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(Array(templates.enumerated()), id: \.offset) { index, phrase in
+                    Button {
+                        edit = TemplateEdit(index: index, text: phrase)
+                    } label: {
+                        Text(phrase).font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .phoneMenuRow()
+                }
+                .onDelete { offsets in model.updateKeyboardSettings { $0.phoneTemplates.remove(atOffsets: offsets) } }
+                .onMove { offsets, destination in
+                    model.updateKeyboardSettings { $0.phoneTemplates.move(fromOffsets: offsets, toOffset: destination) }
+                }
+            } footer: {
+                Text("文章をタップすると編集できます。キーボードの「定型文」ページでもこの順に表示します。")
+            }
+        }
+        .navigationTitle("定型文")
+        .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) { EditButton() }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("定型文を追加", systemImage: "plus") { edit = TemplateEdit() }.labelStyle(.iconOnly)
+            }
+        }
+        .sheet(item: $edit) { item in
+            PhoneTemplateEditor(text: item.text, adding: item.index == nil) { text in
+                model.updateKeyboardSettings { settings in
+                    if let index = item.index {
+                        guard settings.phoneTemplates.indices.contains(index) else { return }
+                        settings.phoneTemplates[index] = text
+                    } else { settings.phoneTemplates.append(text) }
+                }
+            }
+        }
+    }
+}
+
+private struct PhoneTemplateEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var text: String
+    let adding: Bool
+    let save: (String) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("よく使う文章", text: $text, axis: .vertical).lineLimit(3...12)
+            }
+            .navigationTitle(adding ? "定型文を追加" : "定型文を編集")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save(text); dismiss() }
+                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+private struct PhoneFlickBarSettings: View {
+    @EnvironmentObject private var model: DictationModel
+    private var modes: [PhoneFlickBarMode] { model.state.settings.phoneFlickBarModes }
+    private var available: [PhoneFlickBarMode] { PhoneFlickBarMode.allCases.filter { !modes.contains($0) } }
+
+    var body: some View {
+        GeometryReader { viewport in
+            // Keep the same row proportions across phone sizes. Leave room for
+            // both section titles and the flick instructions on shorter screens.
+            let compact = viewport.size.height < 680
+            let screenHeight = viewport.size.height + viewport.safeAreaInsets.top + viewport.safeAreaInsets.bottom
+            let height = min(54, max(38, (screenHeight * 0.057).rounded()))
+            orderList(rowHeight: height, compact: compact)
+        }
+        .navigationTitle("使うキーボードと順番")
+        .toolbar(.hidden, for: .tabBar)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func orderList(rowHeight: CGFloat, compact: Bool) -> some View {
+        List {
+            Section {
+                ForEach(modes, id: \.self) { mode in
+                    HStack(spacing: 8) {
+                        Button {
+                            model.setPhoneFlickBarModes(modes.filter { $0 != mode })
+                        } label: {
+                            Image(systemName: "minus.circle.fill").font(.title2)
+                                .foregroundStyle(modes.count > 1 ? Color.red : Color.secondary)
+                                .frame(width: 44, height: rowHeight).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(modes.count == 1)
+                        .accessibilityLabel("\(mode.title)をバーから外す")
+                        Text(mode.title).font(.headline)
+                    }
+                    .phoneMenuRow(height: rowHeight, leading: 10)
+                }
+                .onMove { source, destination in
+                    var order = modes
+                    order.move(fromOffsets: source, toOffset: destination)
+                    model.setPhoneFlickBarModes(order)
+                }
+            } header: { Text("使うもの（上から順に表示）") } footer: {
+                Text(compact ? "上にフリックで次へ、下で前へ。" : "バーを上にフリックすると次へ、下にフリックすると前へ進みます。最後まで行くと最初に戻ります。")
+            }
+
+            if !available.isEmpty {
+                Section("追加できるもの") {
+                    ForEach(available, id: \.self) { mode in
+                        Button { model.setPhoneFlickBarModes(modes + [mode]) } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "plus.circle.fill").font(.title2).frame(width: 44)
+                                Text(mode.title).font(.headline)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading).contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("\(mode.title)をバーに追加")
+                        .phoneMenuRow(height: rowHeight, leading: 10)
+                    }
+                }
+            }
+            Section {
+                Button("最初の並びに戻す") {
+                    model.setPhoneFlickBarModes(PhoneFlickBarMode.defaultOrder)
+                }
+                .accessibilityHint("使うキーボードとページを最初の7件に戻します")
+                .phoneMenuRow(height: rowHeight)
+            }
+        }
+        .environment(\.defaultMinListRowHeight, rowHeight)
+        .listSectionSpacing(compact ? 0 : 12)
+        .contentMargins(.top, 0, for: .scrollContent)
+        .environment(\.editMode, .constant(.active))
+    }
+}
+
+private struct AIConversionSwitch: View {
+    @EnvironmentObject private var model: DictationModel
+    var body: some View {
+        let apple = model.state.settings.speechChoiceMode == .apple
+        let unavailable = apple && !OnDeviceRefiner.available
+        Toggle("AI変換", isOn: Binding(
+            get: { model.state.settings.aiConversion },
+            set: { enabled in model.updateKeyboardSettings { $0.aiConversion = enabled } }
+        )).disabled(unavailable && !model.state.settings.aiConversion)
+        Text(unavailable ? "この端末ではApple Intelligenceが利用できないため、音声入力の結果をそのまま使います。" :
+                apple ? "音声入力のあと、Apple Intelligenceで句読点を整えます。処理に時間がかかることがあります。" :
+                "音声入力のあと、こえのたねの端末内モデルで、話した言葉を変えずに句読点を補います。")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+}
+
 struct VoiceSeedSettings: View {
     @EnvironmentObject private var model: DictationModel
     var body: some View {
         Form {
             Section {
-                Toggle("フィラー除去（ルール）", isOn: binding(\.removeFillers))
-                Toggle("文章整形（Apple Intelligence）", isOn: binding(\.refineWithAppleIntelligence))
-                    .disabled(!OnDeviceRefiner.available)
-                Text(OnDeviceRefiner.status).font(.caption).foregroundStyle(.secondary)
+                Picker("音声認識", selection: Binding(
+                    get: { model.state.settings.speechChoiceMode },
+                    set: { choice in Task { await model.selectEngine(choice) } }
+                )) {
+                    ForEach(PhoneSpeechEngine.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .disabled(!model.canChangeEngine)
+                if model.changingEngine { ProgressView("日本語モデルを準備中…") }
+                else if !model.modelReady && model.state.settings.speechChoiceMode == .apple {
+                    Button("Appleの日本語モデルを準備") { Task { await model.selectEngine(.apple) } }
+                }
+                Toggle("フィラー除去", isOn: binding(\.removeFillers))
+                AIConversionSwitch()
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    Toggle("文末で間を空けたら自動改行", isOn: binding(\.phoneAutomaticParagraphs))
+                        .disabled(model.state.phase == .listening || model.state.phase == .processing)
+                    Text("オフのときは、話しながら「改行」を押したところでだけ行が変わります。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Picker("マイクの待機時間", selection: Binding(get: { model.state.settings.sessionMinutes }, set: { value in model.updateSettings { $0.sessionMinutes = value } })) {
                     Text("1分").tag(1); Text("5分").tag(5); Text("10分").tag(10)
                 }
                 if model.state.sessionID != nil { Button("マイクを終了") { model.disconnect() } }
-            } header: { Text("音声入力") } footer: { Text("音声から句読点・疑問符を自動で補います。文末のあとに約1.2秒以上の間があると改行します。音声認識・フィラー除去・任意の文章整形は、この端末内で行います。文章整形を使うと、その処理時間が加わります。") }
+            } header: { Text("音声入力") } footer: {
+                Text("音声も文章も端末内で処理します。Apple標準を初めて使うときは、日本語モデルのダウンロードが必要な場合があります。")
+            }
             Section("キーボード") {
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    NavigationLink("キーボードの設定") { PhoneKeyboardSettings() }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("キーを押したときの振動")
+                        Picker("キーを押したときの振動", selection: Binding(
+                            get: { model.state.settings.phoneHaptics }, set: { model.setPhoneHaptics($0) }
+                        )) {
+                            ForEach(PhoneHaptics.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Text("振動を使うには、触覚に対応したiPhoneでキーボードのフルアクセスを許可してください。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }.padding(.vertical, 4)
+                }
                 Picker("変換候補と操作ボタンの文字", selection: Binding(get: { model.state.settings.reviewTextSize ?? .large }, set: { value in
                     model.updateSettings { $0.reviewTextSize = value }
                 })) {
@@ -236,22 +540,31 @@ struct VoiceSeedSettings: View {
                 NavigationLink("データの扱い・権利表示") {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
-                            Text("音声認識はApple SpeechAnalyzer、任意の整形はSystemLanguageModelを使い、クラウド認識へ切り替えません。マイク音声はファイル保存しません。")
+                            Text("音声認識はspeech.cppとApple標準から選べます。AI変換には、それぞれこえのたねの句読点モデルとApple Intelligenceを使います。音声はファイルに保存せず、音声や文章を外部のサーバーへ送りません。")
                             Text("履歴5件、辞書、設定、計測結果はアプリとキーボードの共有領域に保存し、バックアップ対象から除外します。入力先の本文や、手入力した文字列を開発者へ送信する処理はありません。")
-                            Text("かな漢字変換はAzooKeyKanaKanjiConverterの辞書変換を端末内で実行します。変換学習の保存とニューラル変換は使用しません。")
+                            Text("かな漢字変換はAzooKeyKanaKanjiConverterの辞書変換を端末内で実行します。変換の学習をオンにすると、選んだ読みと候補の照合用ハッシュを端末内に保存します。")
+                            if UIDevice.current.userInterfaceIdiom == .phone {
+                                Text("定型文はこの端末で本体アプリとキーボードが共有します。貼り付け操作のほか、コピー履歴をオンにした場合はコピーが変わったときにもクリップボードを読み取ります。履歴は最大10件までメモリに一時保存します。ペースト履歴から個別に削除できます。")
+                            }
                             Text("コピーした文章は端末のクリップボードに入ります。共有と外部リンクは、利用者が操作した場合だけ開きます。")
                             Text(licenses)
                                 .font(.caption)
                         }.padding()
                     }.navigationTitle("データ・権利表示")
                 }
-                LabeledContent("バージョン", value: (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"))
+                LabeledContent("バージョン", value: versionDescription)
             }
         }.navigationTitle("設定")
     }
     private func binding(_ key: WritableKeyPath<LocalSettings, Bool>) -> Binding<Bool> {
         Binding(get: { model.state.settings[keyPath: key] }, set: { value in model.updateSettings { $0[keyPath: key] = value } })
     }
+    private var versionDescription: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+        return "\(version)（ビルド\(build)）"
+    }
+
     private var licenses: String {
         guard let url = Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "txt"),
               let text = try? String(contentsOf: url, encoding: .utf8) else {
@@ -272,7 +585,16 @@ private struct KeyboardReturnView: View {
                 Spacer()
             }
             Spacer()
-            if model.state.phase == .ready || model.state.phase == .listening {
+            if model.needsKeyboardMicrophoneSettings {
+                Image(systemName: "mic.slash").font(.system(size: 44))
+                Text("マイクの許可が必要です").font(.title2.bold())
+                Text("「オトナの音声入力 こえのたね」の設定で「マイク」をオンにしてください。")
+                Button("設定を開く") { Task { await model.openDeviceSettings() } }
+                    .buttonStyle(.borderedProminent)
+            } else if !model.modelReady {
+                Image(systemName: "waveform").font(.system(size: 44))
+                Text(model.missingModelText).font(.headline)
+            } else if model.state.phase == .ready || model.state.phase == .listening {
                 VStack(spacing: 10) {
                     ForEach(0..<3, id: \.self) { _ in
                         HStack(spacing: 6) {
@@ -296,7 +618,7 @@ private struct KeyboardReturnView: View {
                 Text("スワイプしてアプリに戻る").font(.title.bold()).multilineTextAlignment(.center)
                 Text("画面下のバーを右にスワイプして、\n使っていたアプリへ戻ってください。")
                     .font(.subheadline).multilineTextAlignment(.center).foregroundStyle(.secondary)
-                Text("戻ったら、そのまま話せます。")
+                Text(model.state.keyboardLaunch != nil || model.state.phase == .listening ? "戻ったら、そのまま話せます。" : "戻ったら、キーボードのマイクをタップしてください。")
                     .font(.headline).multilineTextAlignment(.center)
             } else if !model.errorMessage.isEmpty {
                 Text(model.errorMessage).multilineTextAlignment(.center)

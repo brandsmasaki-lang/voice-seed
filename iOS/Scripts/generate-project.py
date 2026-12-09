@@ -36,10 +36,15 @@ files += sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "Keyboard").glob
 microphone_level = "../Sources/MicrophoneLevel.swift"
 files.append(microphone_level)
 headers = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "Keyboard").glob("*.h"))
-resources = ["Assets.xcassets", "THIRD_PARTY_NOTICES.txt", "Config/PrivacyInfo.xcprivacy"]
+resources = ["Assets.xcassets", "Settings.bundle", "THIRD_PARTY_NOTICES.txt", "Config/PrivacyInfo.xcprivacy"]
+resources += ["../.build/speech-models/" + model for model in ["parakeet-ja.gguf", "silero-vad.gguf"]]
+keyboard_assets = ["../.build/azoo-dictionary/Dictionary", "../.build/zenz-model/zenz.gguf"]
+runtime = "../.build/zenz-runtime/llama.xcframework"
 references = {}
-for file in files + headers + resources + ["Config/Project.xcconfig", "Config/App-Info.plist", "Config/Keyboard-Info.plist", "Config/App.entitlements", "Config/Keyboard.entitlements"]:
-    kind = "sourcecode.swift" if file.endswith(".swift") else "sourcecode.c.objc" if file.endswith(".m") else "sourcecode.c.h" if file.endswith(".h") else "folder.assetcatalog" if file.endswith(".xcassets") else "text.xcconfig" if file.endswith(".xcconfig") else "text.plist.xml" if file.endswith((".plist", ".entitlements", ".xcprivacy")) else "text"
+for file in files + headers + resources + keyboard_assets + [runtime, "Config/Project.xcconfig", "Config/App-Info.plist", "Config/Keyboard-Info.plist", "Config/App.entitlements", "Config/Keyboard.entitlements"]:
+    kind = "sourcecode.swift" if file.endswith(".swift") else "sourcecode.c.objc" if file.endswith(".m") else "sourcecode.c.h" if file.endswith(".h") else "folder.assetcatalog" if file.endswith(".xcassets") else "text.xcconfig" if file.endswith(".xcconfig") else "wrapper.cfbundle" if file.endswith(".bundle") else "text.plist.xml" if file.endswith((".plist", ".entitlements", ".xcprivacy")) else "file" if file.endswith(".gguf") else "text"
+    if file == runtime: kind = "wrapper.xcframework"
+    if file.endswith("/Dictionary"): kind = "folder"
     references[file] = add("ref:" + file, "isa = PBXFileReference; lastKnownFileType = " + kind + "; path = " + quoted(file) + "; sourceTree = SOURCE_ROOT;")
 package = add("azookey-package", 'isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/azooKey/AzooKeyKanaKanjiConverter"; requirement = { kind = exactVersion; version = 0.11.2; };')
 product = add("azookey-product", "isa = XCSwiftPackageProductDependency; package = " + package + "; productName = KanaKanjiConverterModuleWithDefaultDictionary;")
@@ -65,13 +70,18 @@ for target in ["App", "Keyboard"]:
         sources.append(microphone_level)
     builds = [add(target + ":" + f, "isa = PBXBuildFile; fileRef = " + references[f] + ";") for f in sources]
     source_phase = add(target + "sources", "isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = " + listing(builds) + "; runOnlyForDeploymentPostprocessing = 0;")
-    resource_builds = [add(target + ":resource:" + f, "isa = PBXBuildFile; fileRef = " + references[f] + ";") for f in resources if target == "App" or f.endswith((".txt", ".xcprivacy"))]
+    target_resources = resources if target == "App" else [f for f in resources if f.endswith((".txt", ".xcprivacy"))] + keyboard_assets
+    resource_builds = [add(target + ":resource:" + f, "isa = PBXBuildFile; fileRef = " + references[f] + ";") for f in target_resources]
     resource_phase = add(target + "resources", "isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = " + listing(resource_builds) + "; runOnlyForDeploymentPostprocessing = 0;")
     package_build = [add("azookey-build", "isa = PBXBuildFile; productRef = " + product + ";")] if target == "Keyboard" else []
+    if target == "Keyboard":
+        package_build.append(add("link-llama", "isa = PBXBuildFile; fileRef = " + references[runtime] + ";"))
     frameworks_phase = add(target + "frameworks", "isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = " + listing(package_build) + "; runOnlyForDeploymentPostprocessing = 0;")
     phases = [source_phase, frameworks_phase, resource_phase]
     dependencies = []
     if target == "App":
+        runtime_copy = add("embed-llama-file", "isa = PBXBuildFile; fileRef = " + references[runtime] + "; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, CodeSignOnCopy,); };")
+        phases.append(add("embed-llama", 'isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 10; files = (' + runtime_copy + ',); name = "Embed Frameworks"; runOnlyForDeploymentPostprocessing = 0;'))
         proxy = add("keyboard-proxy", "isa = PBXContainerItemProxy; containerPortal = " + ident("project") + "; proxyType = 1; remoteGlobalIDString = " + targets["Keyboard"] + "; remoteInfo = VoiceSeedKeyboard;")
         dependencies.append(add("keyboard-dependency", "isa = PBXTargetDependency; target = " + targets["Keyboard"] + "; targetProxy = " + proxy + ";"))
         embed = add("embed-keyboard-file", "isa = PBXBuildFile; fileRef = " + products["Keyboard"] + "; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, CodeSignOnCopy,); };")
@@ -80,9 +90,15 @@ for target in ["App", "Keyboard"]:
               "PRODUCT_MODULE_NAME": "VoiceSeedApp" if target == "App" else "VoiceSeedKeyboard",
               "PRODUCT_NAME": "こえのたね" if target == "App" else "VoiceSeedKeyboard",
               "INFOPLIST_FILE": "Config/" + target + "-Info.plist", "CODE_SIGN_ENTITLEMENTS": "Config/" + target + ".entitlements",
-              "CURRENT_PROJECT_VERSION": "32", "MARKETING_VERSION": "0.2.1",
+              "CURRENT_PROJECT_VERSION": "55", "MARKETING_VERSION": "0.2.1",
               "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks"]}
-    if target == "App": values["ASSETCATALOG_COMPILER_APPICON_NAME"] = "AppIcon"
+    if target == "App":
+        values.update({
+            "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
+            "SWIFT_OBJC_BRIDGING_HEADER": "$(SRCROOT)/../.build/speech-ios/include/speech.h",
+            "LIBRARY_SEARCH_PATHS": ["$(inherited)", "$(SRCROOT)/../.build/speech-ios/$(PLATFORM_NAME)"],
+            "OTHER_LDFLAGS": ["$(inherited)", "-lspeech", "-lc++", "-framework", "Accelerate"],
+        })
     else: values.update({"APPLICATION_EXTENSION_API_ONLY": "YES", "SKIP_INSTALL": "YES",
                          "CLANG_ENABLE_OBJC_ARC": "YES",
                          "SWIFT_OBJC_BRIDGING_HEADER": "Keyboard/VoiceSeedKeyboard-Bridging-Header.h"})

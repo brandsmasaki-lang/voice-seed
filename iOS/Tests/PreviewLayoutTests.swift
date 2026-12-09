@@ -27,6 +27,21 @@ final class PreviewTestController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         view.backgroundColor = .systemBackground
+        var phoneCases = 0
+        if traitCollection.userInterfaceIdiom == .phone {
+            for width: CGFloat in [280, 320, 375, 430] {
+                let preview = DictationPreviewView(frame: CGRect(x: 0, y: 0, width: width, height: 44))
+                view.addSubview(preview)
+                preview.display("最初の行です。\n次の行です。", isPreview: true)
+                layout(preview)
+                check(preview.contentSize.height <= 44 && preview.contentOffset.y == 0, "phone clips second line")
+                preview.display(long, isPreview: true)
+                layout(preview)
+                check(preview.bounds.height == 44 && preview.contentOffset.y > 0, "phone preview resized")
+                preview.removeFromSuperview()
+                phoneCases += 2
+            }
+        }
         for width: CGFloat in [280, 304, 414, 688, 760] {
             for height: CGFloat in [46, 80] {
                 let preview = DictationPreviewView(frame: CGRect(x: 0, y: 0, width: width, height: height))
@@ -54,6 +69,35 @@ final class PreviewTestController: UIViewController {
                 preview.removeFromSuperview()
             }
         }
+        // Candidate, key and bar contacts use distinct coordinates. A 13 pt
+        // movement from the bar center stays entirely inside its 44 pt row.
+        var barCases = 0
+        for width: CGFloat in [68, 132, 184, 244] {
+            let bar = PhoneFlickBar(frame: CGRect(x: 20, y: 60, width: width, height: 44))
+            view.addSubview(bar)
+            var actions = [PhoneFlickBar.Action]()
+            bar.onAction = { actions.append($0) }
+            func drag(_ from: CGFloat, _ to: CGFloat, expected: [PhoneFlickBar.Action]) {
+                actions.removeAll()
+                _ = bar.beginFlick(at: CGPoint(x: width / 2, y: from))
+                let end = bar.convert(CGPoint(x: width / 2, y: to), to: bar.window)
+                bar.track(at: end, ended: false)
+                bar.track(at: end, ended: true)
+                check(actions == expected, "bar width=\(width), y=\(from) to \(to): \(actions)")
+                barCases += 1
+            }
+            drag(72, 146, expected: [])  // candidate to keys
+            drag(72, 12, expected: [])   // candidate to bar
+            drag(120, 22, expected: [])  // keys to bar
+            drag(22, 9, expected: [.up])
+            drag(22, 35, expected: [.down])
+            drag(22, 24, expected: [.center])
+            drag(22, 29, expected: [])
+            drag(22, 120, expected: [.down])
+            bar.isEnabled = false
+            drag(22, 9, expected: [])
+            bar.removeFromSuperview()
+        }
         let titles = ["初期表示：先頭から読める", "長文から案内へ戻る：位置をリセット", "長文：上下にスクロールして読み返す"]
         for index in 0..<3 {
             let title = UILabel(frame: CGRect(x: 18, y: 100 + index * 180, width: Int(view.bounds.width) - 36, height: 32))
@@ -64,7 +108,7 @@ final class PreviewTestController: UIViewController {
             if index < 2 { preview.text = instruction }
             layout(preview)
         }
-        let result: [String: Any] = ["passed": failures.isEmpty, "failures": failures, "cases": 80,
+        let result: [String: Any] = ["passed": failures.isEmpty, "failures": failures, "cases": 80 + barCases + phoneCases, "barCases": barCases,
                                    "syntheticOnly": true, "realMicrophoneTested": false]
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("preview-results.json")
         try! JSONSerialization.data(withJSONObject: result, options: .prettyPrinted).write(to: url)

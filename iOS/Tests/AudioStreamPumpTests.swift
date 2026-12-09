@@ -57,8 +57,59 @@ import Speech
             precondition(levels[0] == 0 && levels[1] > 0 && levels[2] > levels[1] && levels[3] == 0)
         }
         print("PASS: microphone meter follows silence, soft and loud PCM, including stereo and integer input")
+        try await testOnset()
         try await testQuestionTiming()
         print("PASS: audio buffer ownership and 48kHz/16kHz conversion; synthetic samples only")
+    }
+
+    private static func testOnset() async throws {
+        let rate = 16_000.0
+        let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+        let router = AudioTapRouter()
+        let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 640)!
+        buf.frameLength = 640
+        func time(_ frame: Int) -> UInt64 { AVAudioTime.hostTime(forSeconds: 1) * UInt64(160_000 + frame) / 16_000 }
+        func feed(_ start: Int, _ sample: Float) {
+            for i in 0..<640 { buf.floatChannelData![0][i] = sample }
+            router.receive(buf, at: time(start))
+        }
+        func drain(_ task: AsyncThrowingStream<[Float], Error>) async throws -> [Float] {
+            var samples: [Float] = []
+            for try await block in task { samples += block }
+            return samples
+        }
+        let (stream, input) = AsyncThrowingStream<[Float], Error>.makeStream()
+        let pump = IOSAudioStreamPump(target: format, continuation: input)
+        router.reset(standby: true)
+        feed(0, -1)
+        feed(640, 0.25)
+        feed(1280, 0.5)
+        let replay = router.begin(pump, from: time(960), now: time(1920))
+        feed(1920, 0.75)
+        router.reset()
+        feed(2560, -1)
+        pump.finish()
+        let all = try await drain(stream)
+        precondition(abs(replay - 0.06) < 0.0001 && all.count == 1600)
+        precondition(all.prefix(320).allSatisfy { $0 == 0.25 })
+        precondition(all.dropFirst(320).prefix(640).allSatisfy { $0 == 0.5 })
+        precondition(all.suffix(640).allSatisfy { $0 == 0.75 })
+        for pass in 0..<3 {
+            let (stream, input) = AsyncThrowingStream<[Float], Error>.makeStream()
+            let pump = IOSAudioStreamPump(target: format, continuation: input)
+            router.reset(standby: true)
+            feed(0, -1)
+            if pass == 0 { router.reset(); router.reset(standby: true) }
+            let now = pass == 1 ? 32_000 : 640
+            let seconds = router.begin(pump, from: pass == 2 ? nil : time(0), now: time(now))
+            precondition(seconds == 0)
+            feed(now, 0.75)
+            router.reset()
+            pump.finish()
+            let result = try await drain(stream)
+            precondition(result.count == 640 && result.allSatisfy { $0 == 0.75 })
+        }
+        print("PASS: exact microphone onset, frame order, cancellation, stale and absent timestamps")
     }
 
     @MainActor private static func testQuestionTiming() async throws {
@@ -88,6 +139,11 @@ import Speech
         statement.append(question)
         let text = OnDeviceCapture.punctuated(statement, start: 0, end: 0.8, pitches: await pump.endingPitches())
         precondition(text == "App Storeに並びました。来られる？", "Each sentence must use its own audio time range")
+        let words = OnDeviceCapture.boundaries(in: statement, matching: text)
+        var transcript = TranscriptBuffer()
+        transcript.update(start: 0, end: 0.8, text: text, isFinal: true, words: words)
+        precondition(transcript.paragraphs(at: [duration.seconds], finalOnly: true) ==
+                     ["App Storeに並びました。", "来られる？"], "Split at the tapped audio time after punctuation changes")
         let pitches = await pump.endingPitches()
         precondition(OnDeviceCapture.punctuated(AttributedString("ね？"), start: 0.32, end: 0.4,
             pitches: pitches, preceding: "そうだよ") == "ね。")

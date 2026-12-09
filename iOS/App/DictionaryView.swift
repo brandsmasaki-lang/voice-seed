@@ -23,7 +23,7 @@ struct DictionaryView: View {
                         written: written.trimmingCharacters(in: .whitespacesAndNewlines), kind: vocabulary ? .vocabulary : nil)
                     model.updateSettings { $0.dictionary.append(entry) }; heard = ""; written = ""
                 }.disabled(heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || written.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || heard.count > 120 || written.count > 120 || model.state.settings.dictionary.count >= 2000)
-            } header: { Text("名前・用語を登録") } footer: { Text("認識ヒントは聞き取りに使い、表記の一律置換はしません。置換辞書の読みは、日本語テンキーの変換候補にも使います。") }
+            } header: { Text("名前・用語を登録") } footer: { Text("置換辞書は音声認識後の修正と日本語テンキーの変換候補に使います。認識ヒントはほかの端末との辞書共有用に保存します。この日本語モデルの聞き取りには反映されません。") }
             Section {
                 ForEach(model.state.settings.preferredCandidates ?? []) { entry in
                     Button { preferredEdit = entry } label: {

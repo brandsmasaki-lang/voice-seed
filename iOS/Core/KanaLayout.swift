@@ -24,3 +24,28 @@ enum KanaLayout {
         return character
     }
 }
+
+/// Only the keyboard holds this index. It is never part of the shared snapshot or voice pipeline.
+struct PhoneLexiconCandidates: Sendable {
+    private var byReading: [String: [String]] = [:]
+
+    init(_ pairs: [(String, String)] = []) {
+        var seen: [String: Set<String>] = [:]
+        for (input, text) in pairs {
+            // UIKit also returns single names and common words without a replacement.
+            guard input != text else { continue }
+            let reading = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            let word = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !reading.isEmpty, !word.isEmpty, reading != word,
+                  reading.count <= 80, word.count <= 4096,
+                  seen[reading, default: []].insert(word).inserted else { continue }
+            byReading[reading, default: []].append(word)
+        }
+    }
+
+    func candidates(for reading: String, after preferred: [String]) -> [String] {
+        guard let words = byReading[reading] else { return preferred }
+        let existing = Set(preferred)
+        return preferred + words.filter { !existing.contains($0) }
+    }
+}

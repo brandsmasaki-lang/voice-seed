@@ -15,6 +15,53 @@ final class SessionTests: XCTestCase {
                              firstPreviewMilliseconds: 100, refinementApplied: false), createdAt: now)
     }
 
+    func testKeyboardCanStopWithoutOwningPasteOrRestoringOldFocus() throws {
+        var state = prepared()
+        var recording = request(state)
+        recording.reviewBeforeInsertion = true
+        XCTAssertTrue(state.begin(recording, at: now))
+        state.preview = "保持する途中の文"
+        XCTAssertTrue(state.ownsCapture(recording, document: recording.documentID, focus: recording.focusID))
+        XCTAssertFalse(state.ownsCapture(nil, document: recording.documentID, focus: recording.focusID))
+        XCTAssertFalse(state.ownsCapture(recording, document: "", focus: recording.focusID))
+        XCTAssertFalse(state.ownsCapture(recording, document: "another", focus: recording.focusID))
+        XCTAssertFalse(state.ownsCapture(recording, document: recording.documentID, focus: UUID()))
+        XCTAssertTrue(try state.stopFromKeyboard(recording, at: now))
+        XCTAssertFalse(try state.stopFromKeyboard(recording, at: now))
+        XCTAssertEqual(state.commands.map(\.kind), [.stop])
+        XCTAssertEqual(state.commands.first?.request?.stoppedAt, now)
+        XCTAssertEqual(state.preview, "保持する途中の文")
+        XCTAssertTrue(state.publish(delivery(recording)))
+        XCTAssertNil(state.delivery)
+        XCTAssertFalse(try state.stopFromKeyboard(recording, at: now))
+        XCTAssertEqual(state.takeRetainedDraft(recording.id)?.text, "合成の文章です。")
+        XCTAssertNil(state.takeRetainedDraft(recording.id))
+    }
+
+    func testStopCannotTargetLocalRecordingOrLaterSession() throws {
+        var state = prepared()
+        var recording = request(state)
+        recording.reviewBeforeInsertion = true
+        recording.documentID = "local-app"
+        XCTAssertTrue(state.begin(recording, at: now))
+        XCTAssertFalse(try state.stopFromKeyboard(recording, at: now))
+        state = prepared()
+        var next = request(state)
+        next.reviewBeforeInsertion = true
+        XCTAssertTrue(state.begin(next, at: now))
+        XCTAssertFalse(try state.stopFromKeyboard(recording, at: now))
+        var stale = next
+        stale.sessionID = UUID()
+        XCTAssertFalse(try state.stopFromKeyboard(stale, at: now))
+        stale = next
+        stale.id = UUID()
+        XCTAssertFalse(try state.stopFromKeyboard(stale, at: now))
+        XCTAssertTrue(state.commands.isEmpty)
+        state.commands = [.init(kind: .cancel, request: next, preservePreview: true)]
+        XCTAssertFalse(try state.stopFromKeyboard(next, at: now))
+        XCTAssertEqual(state.commands.map(\.kind), [.cancel])
+    }
+
     func testReviewKeepsCorrectedTextUntilAnExplicitSinglePaste() {
         var state = prepared()
         var recording = request(state)
@@ -294,12 +341,103 @@ extension SessionTests {
         let encoder = JSONEncoder()
         var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(prepared())) as? [String: Any])
         fields.removeValue(forKey: "retainedDraft")
-        XCTAssertNil(try JSONDecoder().decode(SessionSnapshot.self, from: JSONSerialization.data(withJSONObject: fields)).retainedDraft)
+        let oldSnapshot = try JSONDecoder().decode(SessionSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+        XCTAssertNil(oldSnapshot.retainedDraft)
+        XCTAssertNil(oldSnapshot.parkedDrafts)
         let command = SessionCommand(kind: .cancel, request: request(prepared()))
         var oldCommand = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(command)) as? [String: Any])
         oldCommand.removeValue(forKey: "preservePreview")
-        XCTAssertNil(try JSONDecoder().decode(SessionCommand.self, from: JSONSerialization.data(withJSONObject: oldCommand)).preservePreview)
+        let legacy = try JSONDecoder().decode(SessionCommand.self, from: JSONSerialization.data(withJSONObject: oldCommand))
+        XCTAssertNil(legacy.preservePreview)
+        XCTAssertNil(legacy.request?.parkPreviousDraft)
         let interrupted = SessionCommand(kind: .cancel, request: command.request, preservePreview: true)
         XCTAssertEqual(try JSONDecoder().decode(SessionCommand.self, from: encoder.encode(interrupted)).preservePreview, true)
+    }
+}
+
+extension SessionTests {
+    private func phoneStart(_ state: SessionSnapshot) -> CaptureRequest {
+        var next = request(state)
+        next.reviewBeforeInsertion = true
+        next.parkPreviousDraft = true
+        return next
+    }
+
+    func testPhoneStartKeepsOldDraftOutOfAutomaticInsertion() throws {
+        var state = prepared()
+        state.settings.saveHistory = false
+        let old = RetainedDraft(id: UUID(), text: "以前の入力欄の文", date: now, isInterruptedPreview: true)
+        state.retainedDraft = old
+        let next = phoneStart(state)
+        XCTAssertTrue(state.begin(next, at: now))
+        XCTAssertEqual(state.parkedDrafts, [old])
+        XCTAssertNil(state.retainedDraft)
+        XCTAssertNil(state.takeParkedDraft(old.id), "Do not allow a stale recovery tap during capture")
+        XCTAssertTrue(state.publish(delivery(next, text: "今の入力欄の文")))
+        XCTAssertNil(state.delivery)
+        XCTAssertNil(state.takeRetainedDraft(old.id))
+        XCTAssertEqual(state.takeRetainedDraft(next.id)?.text, "今の入力欄の文")
+        XCTAssertNil(state.takeRetainedDraft(next.id))
+        XCTAssertNil(state.retainedDraft)
+        XCTAssertTrue(state.history.isEmpty)
+        state.disconnect()
+        var restored = try JSONDecoder().decode(SessionSnapshot.self, from: JSONEncoder().encode(state))
+        XCTAssertNil(restored.takeParkedDraft(UUID()))
+        XCTAssertEqual(restored.takeParkedDraft(old.id), old)
+        XCTAssertNil(restored.takeParkedDraft(old.id))
+        XCTAssertNil(restored.parkedDrafts)
+    }
+
+    func testInvalidOrLegacyStartCannotParkDraft() {
+        var state = prepared()
+        state.retainedDraft = .init(id: UUID(), text: "保留中の文", date: now)
+        let original = state
+        let changes: [(inout CaptureRequest) -> Void] = [
+            { $0.parkPreviousDraft = nil }, { $0.parkPreviousDraft = false },
+            { $0.sessionID = UUID() }, { $0.startedAt.addTimeInterval(-6) },
+            { $0.documentID = "local-app" }, { $0.documentID = "" },
+            { $0.reviewBeforeInsertion = nil }, { $0.stoppedAt = $0.startedAt },
+            { $0.id = original.retainedDraft!.id }
+        ]
+        for change in changes {
+            var next = phoneStart(state)
+            change(&next)
+            XCTAssertFalse(state.begin(next, at: now))
+            XCTAssertEqual(state, original)
+        }
+        state.heartbeat = now.addingTimeInterval(-3)
+        let next = phoneStart(state)
+        XCTAssertFalse(state.begin(next, at: now))
+        XCTAssertEqual(state.retainedDraft, original.retainedDraft)
+        XCTAssertNil(state.parkedDrafts)
+    }
+
+    func testSuccessivePhoneDraftsSurviveSilenceAndStayIndividuallyRecoverable() throws {
+        var state = prepared()
+        var saved: [RetainedDraft] = []
+        for index in 0..<8 {
+            let next = phoneStart(state)
+            XCTAssertTrue(state.begin(next, at: now))
+            XCTAssertTrue(state.publish(delivery(next, text: "入力した文" + String(index))))
+            saved.insert(try XCTUnwrap(state.retainedDraft), at: 0)
+            state.phase = .ready
+        }
+        let silent = phoneStart(state)
+        XCTAssertTrue(state.begin(silent, at: now))
+        state.finishWithoutDelivery(silent.id)
+        state.phase = .ready
+        XCTAssertNil(state.retainedDraft)
+        XCTAssertNil(state.delivery)
+        XCTAssertEqual(state.parkedDrafts, saved)
+        var replay = phoneStart(state)
+        replay.id = saved[2].id
+        XCTAssertFalse(state.begin(replay, at: now))
+        let newest = phoneStart(state)
+        XCTAssertTrue(state.begin(newest, at: now))
+        XCTAssertTrue(state.publish(delivery(newest, text: "最後に話した文")))
+        let chosen = saved.remove(at: 2)
+        XCTAssertEqual(state.takeParkedDraft(chosen.id), chosen)
+        XCTAssertEqual(state.parkedDrafts, saved)
+        XCTAssertEqual(state.retainedDraft?.text, "最後に話した文")
     }
 }

@@ -5,15 +5,51 @@ import UIKit
 
 @MainActor final class DictationModel: ObservableObject {
     @Published private(set) var state = SessionSnapshot()
-    @Published private(set) var modelReady = false
+    @Published private(set) var modelReady = PhoneParakeet.bundled
+    private var speechEngine = PhoneParakeet()
+    @Published private(set) var changingEngine = false
+    var canChangeEngine: Bool {
+        !changingEngine && !activating && [.ready, .failed, .inactive].contains(state.phase) && state.request == nil
+    }
+    var missingModelText: String {
+        state.settings.speechChoiceMode == .apple ? "Appleの日本語モデルを準備してください。" : PhoneParakeet.missing
+    }
+
+    func selectEngine(_ choice: PhoneSpeechEngine) async {
+        guard canChangeEngine, choice != state.settings.speechChoiceMode || !modelReady else { return }
+        changingEngine = true
+        defer { changingEngine = false }
+        do {
+            if !synthetic {
+                if choice == .apple { try await JapaneseSpeechModel.install() }
+                else if !PhoneParakeet.bundled { throw DictationFailure.message(PhoneParakeet.missing) }
+            }
+            // A keyboard request may have arrived while an asset was preparing.
+            let warm = state.phase == .ready
+            try update { value in
+                guard value.request == nil, [.ready, .inactive, .failed].contains(value.phase) else {
+                    throw DictationFailure.message("音声入力が終わってから、もう一度選んでください。")
+                }
+                value.settings.speechChoiceMode = choice
+                if warm { value.phase = .preparing }
+            }
+            modelReady = true
+            if warm {
+                prepared?.cancel()
+                prepared = nil
+                speechEngine = PhoneParakeet()
+                await rewarm()
+            }
+        } catch { errorMessage = error.localizedDescription }
+    }
     var microphonePreparationTitle: String {
         AVAudioApplication.shared.recordPermission == .granted ? "マイクを準備" : "続ける"
     }
-    @Published private(set) var downloading = false
     @Published var errorMessage = ""
     @Published var selectedTab = 0
     @Published var showSetup = false
     @Published var showKeyboardReturn = false
+    @Published private(set) var needsKeyboardMicrophoneSettings = false
     private var store: SharedSessionStore?
     private let microphone = MicrophoneSession()
     private var prepared: OnDeviceCapture?
@@ -23,7 +59,9 @@ import UIKit
     private var finishing: Task<Void, Never>?
     private var generation = UUID()
     private var heartbeatAt = Date.distantPast
-    private var publishingPreviewAt = Date.distantPast
+    private var pendingDisconnect: (sessionID: UUID?, message: String)?
+    private var pendingPeak: (requestID: UUID, level: Double)?
+    private var pendingPreview: (requestID: UUID, text: String)?
     private var activating = false
     private let synthetic: Bool
     private let syntheticUI: Bool
@@ -33,6 +71,7 @@ import UIKit
         #endif
         return "明日の打ち合わせは午後3時からです。"
     }
+    private var syntheticParagraphs: [String] = []
     private var lastDeliveryTrace = ""
     private var initialized = false
     private var isForeground = true
@@ -57,13 +96,14 @@ import UIKit
                 store = try SharedSessionStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent("VoiceSeed-UI-" + UUID().uuidString))
             } else { store = try AppGroupContainer.open() }
             IOSPreparationTrace.step(synthetic ? "mode.synthetic" : "mode.realMicrophone")
-            try store?.update { $0.disconnect() }
-            try reload()
+            try await updateWhenAvailable(generation) { $0.disconnect() }
             if let delivery = state.delivery {
                 lastDeliveryTrace = delivery.id.uuidString + delivery.status.rawValue
             }
             if synthetic { modelReady = true }
-            else { modelReady = await JapaneseSpeechModel.ready() }
+            else if state.settings.speechChoiceMode == .apple {
+                modelReady = await JapaneseSpeechModel.ready()
+            }
             initialized = true
             #if DEBUG
             if syntheticUI && ProcessInfo.processInfo.arguments.contains("--synthetic-keyboard-return") {
@@ -87,6 +127,8 @@ import UIKit
         guard let route = VoiceSeedLink(url: url) else { return }
         switch route {
         case .settings: selectedTab = 4
+        case .keyboardSettings:
+            Task { await openDeviceSettings() }
         case .dictate(let ticket):
             isForeground = true
             pendingKeyboardTicket = ticket
@@ -107,10 +149,34 @@ import UIKit
             }
             pendingKeyboardTicket = nil
             guard let launch else { return }
-            selectedTab = 0; showKeyboardReturn = true
+            selectedTab = 0
+            showSetup = false
+            showKeyboardReturn = true
+            needsKeyboardMicrophoneSettings = false
+            if !synthetic {
+                switch AVAudioApplication.shared.recordPermission {
+                case .denied:
+                    needsKeyboardMicrophoneSettings = true
+                    await openDeviceSettings()
+                    return
+                case .undetermined:
+                    let allowed = await AVAudioApplication.requestRecordPermission()
+                    guard showKeyboardReturn else { return }
+                    if !allowed { needsKeyboardMicrophoneSettings = true; return }
+                default: break
+                }
+            }
+            guard modelReady else { return }
             await activate()
-            if state.phase == .ready { try update { $0.keyboardLaunch = launch } }
+            if state.phase == .ready { try await updateWhenAvailable(generation) { $0.keyboardLaunch = launch } }
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    func openDeviceSettings() async {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        if !(await UIApplication.shared.open(url)) {
+            errorMessage = "設定アプリの「アプリ」から「オトナの音声入力 こえのたね」を開いてください。"
+        }
     }
 
     private func reload() throws { if let store { state = try store.read() } }
@@ -118,26 +184,69 @@ import UIKit
         IOSPreparationTrace.step("scene." + String(describing: phase))
         guard phase != .inactive else { return }
         isForeground = phase == .active
+        if isForeground, showKeyboardReturn, needsKeyboardMicrophoneSettings,
+           AVAudioApplication.shared.recordPermission == .granted {
+            needsKeyboardMicrophoneSettings = false
+            if modelReady { Task { await activate() } }
+        }
         try? update { $0.hostIsForeground = isForeground }
     }
     private func update(_ body: (inout SessionSnapshot) throws -> Void) throws {
         guard let store else { throw SharedStoreError.unavailable }
         // Return the committed snapshot under the same lock. A second read
         // could fail with busy after a successful write and lose the command.
-        state = try store.update { value in try body(&value); return value }
+        // Commit the newest recognition together with the next write, including Stop
+        // or Cancel. A busy store leaves it pending for the next polling cycle.
+        state = try store.update { value in
+            if let pendingPreview, pendingPreview.requestID == value.request?.id {
+                value.preview = pendingPreview.text
+            }
+            try body(&value)
+            return value
+        }
+        pendingPreview = nil
+    }
+
+    // nextCommand has already removed the command from the shared queue.
+    // Retry only the uncommitted write, in order, without blocking the main actor.
+    private func updateWhenAvailable(_ token: UUID, _ body: (inout SessionSnapshot) throws -> Void) async throws {
+        while generation == token {
+            try Task.checkCancellation()
+            do { try update(body); return }
+            catch SharedStoreError.busy { try await Task.sleep(for: .milliseconds(40)) }
+        }
+        throw CancellationError()
     }
 
     private func poll() async {
         guard let store else { return }
+        // Never refresh a dead microphone's heartbeat while its lock is busy.
+        if pendingDisconnect != nil { flushDisconnect(); return }
         if pendingKeyboardTicket != nil { await activatePendingKeyboardTicket() }
         do {
             if state.sessionID != nil, state.phase != .listening, state.phase != .processing,
                let end = state.expiresAt, Date() >= end {
                 disconnect(message: "マイクの待機時間が終了しました。必要なときに再開できます。")
+                return
             }
-            if state.sessionID != nil, Date().timeIntervalSince(heartbeatAt) >= 0.4 {
-                heartbeatAt = Date(); try update { $0.refreshHeartbeat(at: heartbeatAt); $0.hostIsForeground = isForeground }
+            let now = Date()
+            let heartbeatDue = state.sessionID != nil && now.timeIntervalSince(heartbeatAt) >= 0.4
+            // Peak over one poll interval so short syllables survive the keyboard's 10 Hz refresh.
+            // Avoid a shared-store write for every audio buffer while Stop is waiting.
+            let peak = pendingPeak
+            if heartbeatDue || pendingPreview != nil || (peak != nil && peak?.level != state.level) {
+                try update {
+                    if let peak, $0.phase == .listening, $0.request?.id == peak.requestID {
+                        $0.level = peak.level
+                    }
+                    if heartbeatDue {
+                        $0.refreshHeartbeat(at: now)
+                        $0.hostIsForeground = isForeground
+                    }
+                }
+                if heartbeatDue { heartbeatAt = now }
             }
+            pendingPeak = nil
             if let command = try store.nextCommand(at: Date()) {
                 IOSPreparationTrace.step("command." + command.kind.rawValue)
                 switch command.kind {
@@ -146,10 +255,25 @@ import UIKit
                     showKeyboardReturn = command.keyboardLaunch != nil
                     await activate()
                     if state.phase == .ready, let launch = command.keyboardLaunch {
-                        try update { $0.keyboardLaunch = launch }
+                        try await updateWhenAvailable(generation) { $0.keyboardLaunch = launch }
                     }
                 case .start:
-                    if let request = command.request { start(request) }
+                    if let request = command.request { await start(request, token: generation) }
+                case .lineBreak:
+                    guard state.phase == .listening, let owner = command.request, owner.id == state.request?.id,
+                          owner.focusID == state.request?.focusID, owner.documentID == state.request?.documentID else { break }
+                    if synthetic {
+                        syntheticParagraphs.append("")
+                        #if DEBUG && targetEnvironment(simulator)
+                        if ProcessInfo.processInfo.arguments.contains("--line-break-fixture"), syntheticParagraphs.count == 2 {
+                            syntheticParagraphs[1] = "次の予定を確認します。"
+                        }
+                        #endif
+                        pendingPreview = (owner.id, syntheticParagraphs.joined(separator: "\n"))
+                    } else if let active {
+                        let preview = active.insertLineBreak(at: command.createdAt)
+                        pendingPreview = (owner.id, preview)
+                    }
                 case .stop:
                     if let request = command.request, state.request?.id == request.id { finish() }
                 case .cancel:
@@ -157,7 +281,7 @@ import UIKit
                         await cancel(preservingPreview: command.preservePreview == true)
                     } else if command.preservePreview == false, let id = command.request?.id {
                         // Finalization may have won the race with explicit discard.
-                        try update { _ = $0.takeRetainedDraft(id) }
+                        try await updateWhenAvailable(generation) { _ = $0.takeRetainedDraft(id) }
                     }
                 case .disconnect: disconnect()
                 case .showSettings: selectedTab = 4
@@ -176,31 +300,25 @@ import UIKit
                 }
             }
         } catch SharedStoreError.busy { }
-        catch { errorMessage = error.localizedDescription }
-    }
-
-    func installModel() async {
-        guard !downloading else { return }; downloading = true
-        defer { downloading = false }
-        do { try await JapaneseSpeechModel.install(); modelReady = await JapaneseSpeechModel.ready() }
+        catch is CancellationError { }
         catch { errorMessage = error.localizedDescription }
     }
 
     func activate() async {
-        guard !activating else { return }
+        guard !activating, pendingDisconnect == nil else { return }
         if state.isLive(at: Date()), state.phase != .failed { return }
-        guard modelReady else { errorMessage = "先に日本語モデルを準備してください。"; return }
+        guard modelReady else { errorMessage = missingModelText; return }
         activating = true; defer { activating = false }
         let token = UUID(); generation = token
         do {
-            try update { $0.activate(at: Date()) }
+            try await updateWhenAvailable(token) { $0.activate(at: Date()) }
             // A real device still needs the ordinary microphone standby session
             // while the host app is in the background. Synthetic dictation drops
             // those buffers and exercises only the keyboard delivery path.
             #if targetEnvironment(simulator)
-            if !synthetic { try await microphone.activate() }
+            if !synthetic { try await microphone.activate(allowHaptics: recordingHaptics) }
             #else
-            if !syntheticUI { try await microphone.activate() }
+            if !syntheticUI { try await microphone.activate(allowHaptics: recordingHaptics) }
             #endif
             if !synthetic {
                 let capture = try await makePrepared()
@@ -208,79 +326,74 @@ import UIKit
                 prepared = capture
             }
             guard generation == token else { return }
-            try update { $0.phase = .ready; $0.heartbeat = Date() }
-        } catch { disconnect(); errorMessage = error.localizedDescription }
+            if !synthetic { microphone.standby() }
+            try await updateWhenAvailable(token) { $0.phase = .ready; $0.heartbeat = Date() }
+        } catch {
+            guard generation == token else { return }
+            disconnect(); errorMessage = error.localizedDescription
+        }
     }
 
     private func makePrepared() async throws -> OnDeviceCapture {
-        try await OnDeviceCapture.prepare(vocabulary: TextPipeline.recognitionVocabulary(state.settings.dictionary, includingReadings: true))
+        try await OnDeviceCapture.prepare(using: speechEngine, apple: state.settings.speechChoiceMode == .apple,
+            vocabulary: TextPipeline.recognitionVocabulary(state.settings.dictionary, includingReadings: true),
+            automaticParagraphs: UIDevice.current.userInterfaceIdiom == .pad || state.settings.phoneAutomaticParagraphs)
     }
 
     func startLocal(benchmark: BenchmarkPhrase? = nil) {
         guard let sessionID = state.sessionID else { return }
         let request = CaptureRequest(id: UUID(), sessionID: sessionID, focusID: UUID(),
-                                     documentID: "local-app", startedAt: Date(), benchmarkID: benchmark?.id)
-        start(request)
+                                     documentID: "local-app", startedAt: Date(), benchmarkID: benchmark?.id, audioStartHostTime: mach_absolute_time())
+        let token = generation
+        Task { await start(request, token: token) }
     }
 
-    private func start(_ request: CaptureRequest, retry: Int = 0) {
+    private func start(_ request: CaptureRequest, token: UUID) async {
+        guard pendingDisconnect == nil else { return }
         do {
             var accepted = false
-            try update { accepted = $0.begin(request, at: Date()) }
+            try await updateWhenAvailable(token) { value in
+                accepted = value.begin(request, at: Date())
+                if !accepted && value.request?.id != request.id { value.finishWithoutDelivery(request.id) }
+                if accepted && !synthetic && prepared == nil {
+                    value.finishWithoutDelivery(request.id)
+                    value.phase = .preparing
+                }
+            }
             IOSPreparationTrace.step(accepted ? "capture.accepted" : "capture.rejected")
-            guard accepted else {
-                if state.request?.id != request.id { try update { $0.finishWithoutDelivery(request.id) } }
+            guard accepted else { return }
+            if synthetic {
+                syntheticParagraphs = [syntheticPhrase]
+                pendingPreview = (request.id, syntheticPhrase)
                 return
             }
-            if synthetic { try? update { $0.preview = syntheticPhrase }; return }
-            guard let capture = prepared else {
-                try update { $0.finishWithoutDelivery(request.id); $0.phase = .preparing }
-                Task { await rewarm() }; return
-            }
+            guard let capture = prepared else { await rewarm(token: token); return }
             prepared = nil; active = capture
             capture.onPreview = { [weak self] text in
                 guard let self, self.state.request?.id == request.id else { return }
-                if Date().timeIntervalSince(self.publishingPreviewAt) >= 0.12 {
-                    self.publishingPreviewAt = Date()
-                    try? self.update { $0.preview = text }
-                }
+                self.pendingPreview = (request.id, text)
             }
             capture.onLevel = { [weak self] level in
                 guard let self, self.state.phase == .listening, self.state.request?.id == request.id else { return }
-                if abs(level - self.state.level) > 0.08 || (level == 0 && self.state.level != 0) { try? self.update { $0.level = level } }
+                let previous = self.pendingPeak
+                let peak = previous?.requestID == request.id ? previous?.level ?? 0 : 0
+                self.pendingPeak = (request.id, max(peak, level))
             }
-            capture.onFailure = { [weak self] _ in
+            capture.onFailure = { [weak self] error in
                 guard let self, self.state.request?.id == request.id, self.state.phase == .listening else { return }
-                self.disconnect(message: "マイクの接続を確認し、もう一度有効にしてください。")
+                self.disconnect(message: error.localizedDescription)
             }
-            capture.start(); microphone.attach(capture)
-        } catch SharedStoreError.busy {
-            guard retry < 25 else { errorMessage = SharedStoreError.busy.localizedDescription; return }
-            let token = generation
-            Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(20))
-                guard let self, self.generation == token else { return }
-                self.start(request, retry: retry + 1)
-            }
-        } catch { errorMessage = error.localizedDescription }
+            microphone.attach(capture, from: request.audioStartHostTime)
+        } catch is CancellationError { }
+        catch { errorMessage = error.localizedDescription }
     }
 
-    func finish(retry: Int = 0) {
-        guard var request = state.request, state.phase == .listening else { return }
+    func finish() {
+        guard var request = state.request, state.phase == .listening,
+              pendingDisconnect == nil, finishing == nil else { return }
         request.stoppedAt = Date()
         let token = generation
-        do { try update { $0.request = request; $0.phase = .processing; $0.level = 0 } }
-        catch SharedStoreError.busy {
-            guard retry < 25 else { errorMessage = SharedStoreError.busy.localizedDescription; return }
-            let requestID = request.id
-            Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(20))
-                guard let self, self.generation == token, self.state.request?.id == requestID else { return }
-                self.finish(retry: retry + 1)
-            }
-            return
-        }
-        catch { errorMessage = error.localizedDescription; return }
+        // Detach immediately even if the keyboard is still writing its snapshot.
         showKeyboardReturn = false
         microphone.attach(nil)
         let capture = active; active = nil
@@ -289,14 +402,23 @@ import UIKit
             guard let self else { return }
             defer { if self.generation == token { self.finishing = nil; self.processingCapture = nil } }
             do {
-                let raw: String
-                if self.synthetic { raw = self.syntheticPhrase }
-                else { raw = try await capture?.finish() ?? "" }
+                try await self.updateWhenAvailable(token) { value in
+                    guard value.sessionID == request.sessionID, value.request?.id == request.id,
+                          value.phase == .listening else { throw CancellationError() }
+                    value.request = request; value.phase = .processing; value.level = 0
+                }
+                let paragraphs: [String]
+                if self.synthetic { paragraphs = self.syntheticParagraphs }
+                else { paragraphs = try await capture?.finish() ?? [] }
+                let raw = paragraphs.joined(separator: "\n")
                 IOSPreparationTrace.step("recognition.finished.characters=" + String(raw.count))
                 let finalized = Date()
                 guard !Task.isCancelled, self.generation == token, self.state.request?.id == request.id else { return }
                 let dictionary = self.state.settings.dictionary
-                var text = TextPipeline.process(raw, entries: dictionary, removeFillers: self.state.settings.removeFillers)
+                let apple = self.state.settings.speechChoiceMode == .apple
+                var lines = paragraphs.map {
+                    TextPipeline.process(apple ? $0 : PhoneSentenceJoin.repair($0), entries: dictionary, removeFillers: self.state.settings.removeFillers)
+                }
                 let refinementStart = Date()
                 var refined = false
                 #if DEBUG && targetEnvironment(simulator)
@@ -304,20 +426,31 @@ import UIKit
                     try await Task.sleep(for: .seconds(4))
                 }
                 #endif
-                if self.state.settings.refineWithAppleIntelligence, OnDeviceRefiner.available, !text.isEmpty {
-                    let candidate = try? await OnDeviceRefiner.refine(text)
-                    guard !Task.isCancelled, self.state.request?.id == request.id else { return }
-                    if let candidate, TextPipeline.acceptsRefinement(original: text, candidate: candidate, dictionary: dictionary) {
-                        text = candidate; refined = true
+                if self.state.settings.aiConversion, !apple || OnDeviceRefiner.available {
+                    let protected = Set(dictionary.map(\.written))
+                    for i in lines.indices where !lines[i].isEmpty {
+                        let original = lines[i]
+                        let candidate: String?
+                        if apple { candidate = try? await OnDeviceRefiner.refine(original) }
+                        else { candidate = LocalPunctuationModel.refine(original, preserving: protected) }
+                        guard !Task.isCancelled, self.state.request?.id == request.id else { return }
+                        if let candidate, candidate != original,
+                           candidate.filter({ !"、。".contains($0) && !$0.isWhitespace }) == original.filter({ !"、。".contains($0) && !$0.isWhitespace }),
+                           TextPipeline.acceptsRefinement(original: original, candidate: candidate, dictionary: dictionary) {
+                            lines[i] = candidate
+                            refined = true
+                        }
                     }
                 }
+                let text = lines.joined(separator: "\n")
                 let finished = Date()
                 let metrics = DictationMetrics(speechSeconds: max(0, request.stoppedAt!.timeIntervalSince(request.startedAt)),
                     finalizationMilliseconds: max(0, finalized.timeIntervalSince(request.stoppedAt!) * 1000),
                     refinementMilliseconds: refined ? finished.timeIntervalSince(refinementStart) * 1000 : 0,
                     firstPreviewMilliseconds: capture?.previewMilliseconds, refinementApplied: refined)
                 guard self.generation == token, self.state.request?.id == request.id else { return }
-                try self.update { value in
+                try await self.updateWhenAvailable(token) { value in
+                    guard value.sessionID == request.sessionID, value.request?.id == request.id else { throw CancellationError() }
                     if text.isEmpty { value.finishWithoutDelivery(request.id, preservingPreview: true) }
                     else {
                         let delivery = TextDelivery(request: request, text: text, metrics: metrics, createdAt: finished)
@@ -335,22 +468,31 @@ import UIKit
                 await self.rewarm(token: token)
             } catch {
                 guard self.generation == token, self.state.request?.id == request.id else { return }
-                if !(error is CancellationError), !(error is DictationFailure) { self.errorMessage = error.localizedDescription }
-                try? self.update { $0.finishWithoutDelivery(request.id, preservingPreview: true) }
-                await self.rewarm(token: token)
+                if case DictationFailure.noSpeech = error { /* No text to deliver. */ }
+                else if !(error is CancellationError) { self.errorMessage = error.localizedDescription }
+                await self.endRequest(request, token: token, preservingPreview: true)
             }
         }
     }
 
     func cancel(preservingPreview: Bool = false) async {
+        guard let request = state.request, pendingDisconnect == nil else { return }
         finishing?.cancel(); finishing = nil; microphone.attach(nil); active?.cancel(); active = nil
         processingCapture?.cancel(); processingCapture = nil
         let token = UUID(); generation = token
-        try? update {
-            if let id = $0.request?.id { $0.finishWithoutDelivery(id, preservingPreview: preservingPreview) }
-            $0.phase = .preparing; $0.level = 0
-        }
-        await rewarm(token: token)
+        await endRequest(request, token: token, preservingPreview: preservingPreview)
+    }
+
+    private func endRequest(_ request: CaptureRequest, token: UUID, preservingPreview: Bool) async {
+        do {
+            try await updateWhenAvailable(token) { value in
+                guard value.sessionID == request.sessionID, value.request?.id == request.id else { throw CancellationError() }
+                value.finishWithoutDelivery(request.id, preservingPreview: preservingPreview)
+                value.phase = .preparing
+            }
+            await rewarm(token: token)
+        } catch is CancellationError { }
+        catch { disconnect(message: error.localizedDescription) }
     }
 
     private func rewarm(token: UUID? = nil) async {
@@ -363,17 +505,57 @@ import UIKit
                 prepared?.cancel(); prepared = capture
             }
             guard generation == token, state.sessionID != nil else { return }
-            try update { $0.phase = .ready; $0.heartbeat = Date() }
-        } catch { disconnect(); errorMessage = error.localizedDescription }
+            if !synthetic { microphone.standby() }
+            try await updateWhenAvailable(token) { $0.phase = .ready; $0.heartbeat = Date() }
+        } catch {
+            guard generation == token else { return }
+            disconnect(); errorMessage = error.localizedDescription
+        }
     }
 
     func disconnect(message: String = "") {
+        needsKeyboardMicrophoneSettings = false
         showKeyboardReturn = false
         generation = UUID(); finishing?.cancel(); finishing = nil
         microphone.attach(nil); active?.cancel(); prepared?.cancel(); active = nil; prepared = nil
         processingCapture?.cancel(); processingCapture = nil
         microphone.deactivate()
-        try? update { $0.disconnect(message: message) }
+        // Drop the weights once the last in-flight request exits. A subsequent activation
+        // owns a new instance, so a delayed cancellation cannot unload its recognizer.
+        speechEngine = PhoneParakeet()
+        pendingDisconnect = (state.sessionID, message)
+        flushDisconnect()
+    }
+
+    private func flushDisconnect() {
+        guard let pendingDisconnect else { return }
+        do {
+            try update { value in
+                guard value.sessionID == pendingDisconnect.sessionID else { return }
+                value.disconnect(message: pendingDisconnect.message)
+            }
+            self.pendingDisconnect = nil
+        } catch SharedStoreError.busy {
+            // The next poll retries without announcing the old session as live.
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    // Keyboard preferences do not require restarting the speech recognizer.
+    private var recordingHaptics: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && state.settings.phoneHaptics != .off
+    }
+    func setPhoneHaptics(_ level: PhoneHaptics) {
+        updateKeyboardSettings { $0.phoneHaptics = level }
+        if state.sessionID != nil { microphone.setRecordingHaptics(recordingHaptics) }
+    }
+
+    func setPhoneFlickBarModes(_ modes: [PhoneFlickBarMode]) {
+        updateKeyboardSettings { $0.phoneFlickBarModes = modes }
+    }
+
+    func updateKeyboardSettings(_ change: (inout LocalSettings) -> Void) {
+        do { try update { change(&$0.settings) } }
+        catch { errorMessage = error.localizedDescription }
     }
 
     func updateSettings(_ change: (inout LocalSettings) -> Void) {

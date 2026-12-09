@@ -24,7 +24,11 @@ import SwiftUI
 
     private var application: some View {
         MainView().environmentObject(model)
-            .tint(Color(red: 0.13, green: 0.36, blue: 0.28))
+            .tint(Color(uiColor: UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 0.42, green: 0.85, blue: 0.68, alpha: 1)
+                    : UIColor(red: 0.13, green: 0.36, blue: 0.28, alpha: 1)
+            }))
             .task { await model.initialize() }
             .onOpenURL { model.handleIncomingURL($0) }
             .onChange(of: scenePhase) { _, phase in model.sceneChanged(phase) }
@@ -34,8 +38,8 @@ import SwiftUI
 #if DEBUG
 /// Isolated, in-memory input fields for comparing keyboard builds on the same device.
 private struct CorrectionBench: View {
-    @State private var text = ""
-    @State private var second = ""
+    @State private var text = ProcessInfo.processInfo.arguments.contains("--kanji-context") ? "汚れたシャツを" : ""
+    @State private var second = ProcessInfo.processInfo.arguments.contains("--kanji-context") ? "項目を" : ""
     @State private var status = ""
     @FocusState private var field: Int?
     private var phrase: String {
@@ -58,7 +62,7 @@ private struct CorrectionBench: View {
                         return true
                     }
                     field = 1
-                    status = prepared ? (UIDevice.current.userInterfaceIdiom == .pad ? "「修正する」か「貼り付ける」を選んでください" : "入力先に戻り、「貼り付ける」をタップしてください") : "入力待ちの文章があります"
+                    status = prepared ? (UIDevice.current.userInterfaceIdiom == .pad ? "「修正する」か「貼り付ける」を選んでください" : "入力先のキーボード左上にある「…」から、保留した文を貼り付けられます") : "入力待ちの文章があります"
                 } catch { status = error.localizedDescription }
             }
             Text(status).font(.footnote)

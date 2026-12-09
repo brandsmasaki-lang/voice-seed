@@ -19,13 +19,20 @@ jobs:
         run: |
           python3 iOS/Scripts/generate-project.py --check
           bash iOS/Scripts/test-core.sh
+          bash iOS/Scripts/prepare-azoo-dictionary.sh
           swift test --package-path iOS
+      - name: Prepare verified on-device speech library and Japanese models
+        run: |
+          bash iOS/Scripts/build-speech-ios.sh iphonesimulator
+          bash iOS/Scripts/prepare-speech-models.sh
+          bash iOS/Scripts/prepare-zenz-model.sh
+          bash iOS/Scripts/prepare-zenz-runtime.sh
       - name: Build iPhone app with embedded keyboard, without signing credentials
         run: |
           set -o pipefail
           xcodebuild -project iOS/VoiceSeed.xcodeproj -scheme VoiceSeed-iOS \
             -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath iOS/.build/DerivedData CODE_SIGNING_ALLOWED=NO build \
+            -derivedDataPath iOS/.build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build \
             | tee /tmp/voice-seed-ios-build.log
       - name: Validate embedded extension and PC icon
         run: python3 iOS/Scripts/check-build.py iOS/.build/DerivedData/Build/Products/Debug-iphonesimulator
