@@ -148,20 +148,25 @@ actor Parakeet {
                 frame.removeAll(keepingCapacity: true)
                 if samples.isEmpty { continue }
                 let silence = position - lastVoice
-                if silence >= 9_600 || (samples.count >= 24_000 && silence >= 3_520)
-                    || (samples.count >= 240_000 && silence >= 1_280) || samples.count >= 400_000 {
+                if ParakeetPunctuation.shouldCommit(samples: samples.count, silence: silence) {
                     try commit()
-                    await preview(transcript.preview)
+                    await preview(ParakeetPunctuation.repair(transcript.preview))
                 } else if position >= nextPreview && !quiet {
                     let partial = try decode(samples)
-                    if !partial.isEmpty { await preview(transcript.preview + partial) }
+                    if !partial.isEmpty {
+                        var draft = transcript
+                        draft.update(start: Double(firstVoice) / 16_000, end: Double(lastVoice) / 16_000,
+                                     text: partial, isFinal: false)
+                        await preview(ParakeetPunctuation.repair(draft.preview))
+                    }
                     nextPreview = position + 24_000
                 }
             }
         }
         if !samples.isEmpty { samples += frame; try commit() }
         try Task.checkCancellation()
-        return JapaneseSentenceEnding.complete(DeveloperTermCorrection.apply(transcript.finalText))
+        let text = ParakeetPunctuation.repair(transcript.finalText)
+        return JapaneseSentenceEnding.complete(DeveloperTermCorrection.apply(text))
     }
 }
 #endif

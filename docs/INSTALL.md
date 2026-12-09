@@ -1,4 +1,4 @@
-# こえのたねの使い始め方（MacのGitHub版 0.7.12）
+# こえのたねの使い始め方（MacのGitHub版 0.7.13）
 
 配布元：株式会社ブランズバンクシステムズ
 公式案内：https://ai-no-tane.com/lp/koenotane/

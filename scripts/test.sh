@@ -23,6 +23,10 @@ swiftc -target arm64-apple-macosx26.0 -module-cache-path "$PWD/.build/module-cac
 swiftc -target arm64-apple-macosx26.0 -module-cache-path "$PWD/.build/module-cache" \
     -parse-as-library Sources/TranscriptBuffer.swift Tests/TranscriptBufferTests.swift -o .build/TranscriptBufferTests
 .build/TranscriptBufferTests
+swiftc -target arm64-apple-macosx26.0 -module-cache-path "$PWD/.build/module-cache" -D SPEECH_CPP \
+    -parse-as-library Sources/TranscriptBuffer.swift Sources/ParakeetPunctuation.swift Tests/ParakeetPunctuationTests.swift \
+    -o .build/ParakeetPunctuationTests
+.build/ParakeetPunctuationTests
 swiftc -target arm64-apple-macosx26.0 -module-cache-path "$PWD/.build/module-cache" \
     -parse-as-library Sources/ModifierShortcutState.swift Tests/ModifierShortcutStateTests.swift -o .build/ModifierShortcutStateTests
 .build/ModifierShortcutStateTests
