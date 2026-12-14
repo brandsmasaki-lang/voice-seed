@@ -54,14 +54,23 @@ import ApplicationServices
         return flagsAge < upAge && upAge < downAge
     }
 
+    nonisolated private static func arrowHeld() -> Bool {
+        (CGKeyCode(kVK_LeftArrow)...CGKeyCode(kVK_UpArrow)).contains {
+            CGEventSource.keyState(.combinedSessionState, key: $0)
+        }
+    }
+
     func sampleModifiers(readFlags: () -> CGEventFlags = { CGEventSource.flagsState(.combinedSessionState) },
+                         arrowHeld: () -> Bool = { FnKeyMonitor.arrowHeld() },
                          readKeyDownCount: () -> UInt32 = { CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown) }) {
         guard !refreshInputProtection() else { return }
         let flags = readFlags()
+        // Cursor keys can carry a synthetic Fn flag, even across repeated polls.
         let fn = flags.contains(.maskSecondaryFn)
+        let cursorKey = fn && (flags.contains(.maskNumericPad) || arrowHeld())
         let action = sampledHold.sample(
             fn: fn,
-            otherModifier: !flags.intersection([.maskCommand, .maskShift, .maskControl, .maskAlternate]).isEmpty,
+            otherModifier: cursorKey || !flags.intersection([.maskCommand, .maskShift, .maskControl, .maskAlternate]).isEmpty,
             keyDownCount: readKeyDownCount(),
             typingEndedBeforeFn: typingEndedBeforeFn())
         switch action {
@@ -144,7 +153,7 @@ import ApplicationServices
         }
         guard type == .flagsChanged else { return }
         let flags = event.flags
-        let other = !flags.intersection([.maskCommand, .maskShift, .maskControl, .maskAlternate]).isEmpty
+        let other = !flags.intersection([.maskNumericPad, .maskCommand, .maskShift, .maskControl, .maskAlternate]).isEmpty
         switch state.update(keyCode: event.getIntegerValueField(.keyboardEventKeycode),
                             fnDown: flags.contains(.maskSecondaryFn), otherModifiers: other) {
         case .pressed: onPress?()

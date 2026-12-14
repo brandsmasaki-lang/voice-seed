@@ -137,16 +137,25 @@ import CoreGraphics
         #if APP_STORE
         events.removeAll()
         func poll(_ down: Bool) {
-            monitor.sampleModifiers(readFlags: { down ? [.maskSecondaryFn] : [] }, readKeyDownCount: { 0 })
+            monitor.sampleModifiers(readFlags: { down ? [.maskSecondaryFn] : [] }, arrowHeld: { false }, readKeyDownCount: { 0 })
         }
-        poll(false); poll(true)
+        poll(false)
+        poll(true) // Fn flag arrives before arrow state.
+        for _ in 0..<3 {
+            monitor.sampleModifiers(readFlags: { [.maskSecondaryFn] }, arrowHeld: { true }, readKeyDownCount: { 0 })
+        }
+        poll(false)
+        monitor.sampleModifiers(readFlags: { [.maskSecondaryFn, .maskNumericPad] }, arrowHeld: { false }, readKeyDownCount: { 0 })
+        poll(false)
+        check(events.isEmpty, "Arrow keys with synthetic Fn flags must not record")
+        poll(true); poll(true)
         protected = true
         monitor.sampleModifiers(readFlags: { preconditionFailure("Protected modifiers must not be read") },
                                 readKeyDownCount: { preconditionFailure("Protected keyboard activity must not be read") })
         protected = false
         poll(true); poll(false)
         check(events == ["press", "interrupt"], "Polling ignores the held Fn across protection")
-        poll(true); poll(false)
+        poll(true); poll(true); poll(false)
         check(events == ["press", "interrupt", "press", "release"], "Polling recovers on the next fresh hold")
         #endif
         print("PASS: \(checks) AppModel integration checks (synthetic assets and Fn events; no microphone recording)")

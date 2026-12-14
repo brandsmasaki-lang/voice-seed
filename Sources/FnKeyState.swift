@@ -37,6 +37,7 @@ struct FnKeyState {
 struct SampledFnHold {
     private var previousFn: Bool?
     private var previousKeyDownCount: UInt32?
+    private var pendingPress = false
     private(set) var recording = false
 
     mutating func sample(fn: Bool, otherModifier: Bool, keyDownCount: UInt32,
@@ -44,6 +45,14 @@ struct SampledFnHold {
         defer { previousFn = fn; previousKeyDownCount = keyDownCount }
         guard let previousFn else { return nil }
         let chord = otherModifier || previousKeyDownCount != keyDownCount
+        // A cursor key can set Fn one poll before its key-down is visible.
+        // Confirm one sample later, before opening the mic or presenting the HUD.
+        if pendingPress {
+            pendingPress = false
+            guard fn, !chord else { return nil }
+            recording = true
+            return .pressed
+        }
         if recording && chord {
             recording = false
             return .keyboardChord
@@ -54,8 +63,7 @@ struct SampledFnHold {
         }
         if fn && !previousFn && !otherModifier,
            previousKeyDownCount == keyDownCount || typingEndedBeforeFn() {
-            recording = true
-            return .pressed
+            pendingPress = true
         }
         return nil
     }

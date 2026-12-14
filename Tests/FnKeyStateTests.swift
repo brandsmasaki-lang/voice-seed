@@ -38,21 +38,30 @@ import Foundation
         }
         precondition(sample(true, 0) == nil, "Opening with Fn already held must not start recording")
         precondition(sample(false, 0) == nil)
+        precondition(sample(true, 0) == nil)
+        precondition(sample(false, 0) == nil, "A single Fn pulse must not open the recording HUD")
+        precondition(sample(true, 0) == nil)
         precondition(sample(true, 0) == .pressed)
         precondition(sample(true, 0) == nil)
         precondition(sample(false, 0) == .released)
         precondition(sample(true, 1) == nil, "A keyboard chord in the same sample is not a standalone Fn")
         precondition(sample(false, 1) == nil)
+        precondition(sample(true, 1) == nil)
         precondition(sample(true, 1) == .pressed)
         precondition(sample(false, 2) == .keyboardChord, "Fn+Delete between samples cancels before release")
         precondition(sample(true, 2, modifier: true) == nil)
         precondition(sample(true, 2) == nil, "Releasing a modifier with Fn still down must not start")
         precondition(sample(false, 2) == nil)
         precondition(sampled.sample(fn: true, otherModifier: false, keyDownCount: 3,
-                                    typingEndedBeforeFn: true) == .pressed, "Typing and releasing a key just before Fn must start dictation")
+                                    typingEndedBeforeFn: true) == nil)
+        precondition(sample(true, 3) == .pressed, "Typing and releasing a key just before Fn must start dictation")
         precondition(sampled.sample(fn: true, otherModifier: false, keyDownCount: 4,
                                     typingEndedBeforeFn: true) == .keyboardChord, "Typing during an active hold still cancels")
         precondition(sample(false, 4) == nil)
+        precondition(sample(true, 4) == nil)
+        precondition(sample(true, 5) == nil, "A late arrow key-down must suppress the pending Fn press")
+        precondition(sample(true, 5) == nil)
+        precondition(sample(false, 5) == nil)
         print("PASS: Fn event, modifier sample and recording lifecycle checks")
     }
 }
